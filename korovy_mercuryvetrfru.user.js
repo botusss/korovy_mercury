@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         korovy_mercuryvetrfru
 // @namespace    mercuryvetrfru
-// @version      0.2.0
+// @version      0.2.1
 // @description  Автоматический поиск и добавление животных из файла Excel в ИС Меркурий
 // @author       Vit O
 // @license      MIT
@@ -23,6 +23,8 @@
     saveTimeoutMs: 45000,
     maxPages: 100,
     pagePauseMs: 800,
+    notFoundRetries: 2,
+    notFoundRetryDelayMs: 1200,
     maxReturnAttempts: 10,
     returnDelayMs: 3500,
     returnDelayStepMs: 700,
@@ -50,7 +52,8 @@
     minimized: isMinimizedStored,
     sourceUrl: window.location.href,
     notice: null,
-    selectedKeepingPlace: null
+    selectedKeepingPlace: null,
+    facilityName: ''
   };
 
   function isOnOperatorUi() {
@@ -147,6 +150,8 @@
     try {
       var currentPlace = readCurrentKeepingPlace();
       if (currentPlace) state.selectedKeepingPlace = currentPlace;
+      var fac = detectFacilityName();
+      if (fac) state.facilityName = fac;
 
       var record = Object.assign({
         savedAt: Date.now(),
@@ -160,6 +165,7 @@
         pauseMs: CFG.pauseMs,
         autoSaveEvery: CFG.autoSaveEvery,
         selectedKeepingPlace: state.selectedKeepingPlace,
+        facilityName: state.facilityName,
         pendingAction: null
       }, payload || {});
       localStorage.setItem(CFG.returnStorageKey, JSON.stringify(record));
@@ -178,20 +184,101 @@
     return document.getElementById('herriot-keeping-place-select');
   }
 
+  function isValidKeepingOptionValue(val) {
+    var v = String(val || '').trim().toLowerCase();
+    return v !== '' && v !== 'null' && v !== '0' && v !== '-1' && v !== 'undefined';
+  }
+
+  function getValidKeepingOptions(selectEl) {
+    if (!selectEl || !selectEl.options) return [];
+    var res = [];
+    for (var i = 0; i < selectEl.options.length; i++) {
+      var opt = selectEl.options[i];
+      if (isValidKeepingOptionValue(opt.value)) {
+        res.push(opt);
+      }
+    }
+    return res;
+  }
+
   function isKeepingPlaceSelected() {
     var keeping = getKeepingSelectElement();
     if (!keeping) return false;
-    var val = String(keeping.value || '').trim();
-    return val !== '' && val !== 'null' && val !== '0' && val !== '-1';
+    return isValidKeepingOptionValue(keeping.value);
   }
 
   function readCurrentKeepingPlace() {
     var keeping = getKeepingSelectElement();
     if (!keeping || !isKeepingPlaceSelected()) return null;
     var opt = keeping.options && keeping.selectedIndex >= 0 ? keeping.options[keeping.selectedIndex] : null;
+    var enterpriseAttr = opt ? String(opt.getAttribute('data-enterprise') || '').replace(/\s+/g, ' ').trim() : '';
+    var optText = opt ? String(opt.textContent || '').replace(/\s+/g, ' ').trim() : '';
     return {
       value: String(keeping.value).trim(),
-      text: opt ? String(opt.textContent || '').replace(/\s+/g, ' ').trim() : ''
+      text: optText,
+      enterprise: enterpriseAttr
+    };
+  }
+
+  function detectFacilityName() {
+    var place = readCurrentKeepingPlace();
+    if (place && (place.enterprise || place.text)) {
+      return place.enterprise || place.text;
+    }
+    var headerLinkBold = document.querySelector('#top-menu #loggedas a b');
+    if (headerLinkBold) {
+      var t = String(headerLinkBold.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t) return t;
+    }
+    var headerLink = document.querySelector('#top-menu #loggedas a');
+    if (headerLink) {
+      var t2 = String(headerLink.textContent || '').replace(/\s+/g, ' ').trim();
+      if (t2) return t2;
+    }
+    if (state.selectedKeepingPlace && (state.selectedKeepingPlace.enterprise || state.selectedKeepingPlace.text)) {
+      return state.selectedKeepingPlace.enterprise || state.selectedKeepingPlace.text;
+    }
+    return state.facilityName || '';
+  }
+
+  function checkKeepingPlaceState() {
+    var keeping = getKeepingSelectElement();
+    var validOpts = getValidKeepingOptions(keeping);
+    var selected = isKeepingPlaceSelected();
+
+    if (!keeping) {
+      return {
+        ok: true,
+        warning: '',
+        reason: ''
+      };
+    }
+
+    if (!selected) {
+      if (validOpts.length > 1) {
+        return {
+          ok: false,
+          reason: 'ХОЗЯЙСТВО НЕ ВЫБРАНО (доступно вариантов: ' + validOpts.length + ')'
+        };
+      }
+      return {
+        ok: false,
+        reason: 'ХОЗЯЙСТВО НЕ ВЫБРАНО'
+      };
+    }
+
+    var current = readCurrentKeepingPlace();
+    if (state.selectedKeepingPlace && state.selectedKeepingPlace.value && current && current.value !== state.selectedKeepingPlace.value) {
+      return {
+        ok: false,
+        reason: 'ВЫБРАНО ДРУГОЕ ХОЗЯЙСТВО (' + (current.text || current.value) + ')'
+      };
+    }
+
+    return {
+      ok: true,
+      warning: validOpts.length > 1 ? 'В списке несколько хозяйств (' + validOpts.length + '), проверено выбранное' : '',
+      reason: ''
     };
   }
 
@@ -205,11 +292,12 @@
       var opt = keeping.options[i];
       var optVal = String(opt.value || '').trim();
       var optText = String(opt.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!isValidKeepingOptionValue(optVal)) continue;
       if (savedPlace.value && optVal === savedPlace.value) {
         matchedValue = optVal;
         break;
       }
-      if (!matchedValue && savedPlace.text && optText === savedPlace.text && optVal && optVal !== 'null' && optVal !== '0' && optVal !== '-1') {
+      if (!matchedValue && savedPlace.text && optText === savedPlace.text) {
         matchedValue = optVal;
       }
     }
@@ -228,6 +316,8 @@
     try {
       var currentPlace = readCurrentKeepingPlace();
       if (currentPlace) state.selectedKeepingPlace = currentPlace;
+      var fac = detectFacilityName();
+      if (fac) state.facilityName = fac;
 
       var targetKey = explicitKey || getSessionKey();
       var payload = Object.assign({
@@ -242,6 +332,7 @@
         pauseMs: CFG.pauseMs,
         autoSaveEvery: CFG.autoSaveEvery,
         selectedKeepingPlace: state.selectedKeepingPlace,
+        facilityName: state.facilityName,
         pendingAction: null
       }, extra || {});
 
@@ -484,6 +575,95 @@
     return -1;
   }
 
+  function extractRowInventoryNumbers(tr) {
+    var numbers = [];
+    function addVal(v) {
+      var n = norm(v);
+      if (n && numbers.indexOf(n) === -1) numbers.push(n);
+    }
+
+    var internalInput = tr.querySelector('input.animal-list-animalInternalNumber');
+    if (internalInput) addVal(internalInput.value);
+
+    var labelInput = tr.querySelector('input.animal-list-animalLabel');
+    if (labelInput) addVal(labelInput.value);
+
+    var animalNumInput = tr.querySelector('input.animal-list-animalNumber');
+    if (animalNumInput) addVal(animalNumInput.value);
+
+    var markings = tr.querySelectorAll('.herriot-markings-wrapper .marking-container, .marking-container');
+    for (var i = 0; i < markings.length; i++) {
+      var clone = markings[i].cloneNode(true);
+      var badges = clone.querySelectorAll('.herriot-marking-type');
+      for (var b = 0; b < badges.length; b++) badges[b].remove();
+      var txt = String(clone.textContent || '').replace(/\s+/g, ' ').trim();
+      addVal(txt);
+      var parts = txt.split(/[\s,;:/|]+/);
+      for (var p = 0; p < parts.length; p++) {
+        if (/^[a-zа-я0-9_-]{1,30}$/i.test(parts[p]) && !/^(бирка|чип|тату|тавро|номер)$/i.test(parts[p])) {
+          addVal(parts[p]);
+        }
+      }
+    }
+
+    return numbers;
+  }
+
+  function collectExistingInventorySet() {
+    var set = {};
+    var rows = document.querySelectorAll('#tbodyAnimalList tr.animal-list-row');
+    for (var i = 0; i < rows.length; i++) {
+      var nums = extractRowInventoryNumbers(rows[i]);
+      for (var j = 0; j < nums.length; j++) {
+        set[nums[j]] = true;
+      }
+    }
+    return set;
+  }
+
+  function applyPrecheckAlreadyInInventory() {
+    var existing = collectExistingInventorySet();
+    var skippedCount = 0;
+    for (var i = 0; i < state.animals.length; i++) {
+      var item = state.animals[i];
+      var key = norm(item.number);
+      if (key && existing[key]) {
+        item._precheckedInInventory = true;
+        skippedCount++;
+        state.skip++;
+        logStatus(item, 'Уже в описи', 'Найдено в #tbodyAnimalList при загрузке файла');
+      }
+    }
+    return skippedCount;
+  }
+
+  function sanitizeFilenamePart(str) {
+    return String(str || '')
+      .replace(/[\\/:*?"<>|]+/g, ' ')
+      .replace(/["'«»]/g, '')
+      .replace(/\s+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 80);
+  }
+
+  function formatTimestampForFilename() {
+    var d = new Date();
+    function pad(n) { return n < 10 ? '0' + n : String(n); }
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + '_' +
+      pad(d.getHours()) + '-' + pad(d.getMinutes()) + '-' + pad(d.getSeconds());
+  }
+
+  function buildLogFilename() {
+    var facRaw = detectFacilityName();
+    var facClean = sanitizeFilenamePart(facRaw);
+    var stamp = formatTimestampForFilename();
+    if (facClean) {
+      return 'лог_меркурий_' + facClean + '_' + stamp + '.xlsx';
+    }
+    return 'лог_меркурий_' + stamp + '.xlsx';
+  }
+
   function updateLiveLog(number, status) {
     var container = document.getElementById('haa-live-log');
     if (!container) return;
@@ -494,12 +674,13 @@
     else if (status.indexOf('Уже') !== -1 || status.indexOf('стоит') !== -1) color = '#e65100';
     else if (
       status.indexOf('ХОЗЯЙСТВО НЕ ВЫБРАНО') !== -1 ||
+      status.indexOf('ВЫБРАНО ДРУГОЕ ХОЗЯЙСТВО') !== -1 ||
       status.indexOf('Ошибка') !== -1 ||
       status.indexOf('Не найдено') !== -1 ||
       status.indexOf('Кличка не совпала') !== -1
     ) {
       color = '#c62828';
-      if (status.indexOf('ХОЗЯЙСТВО НЕ ВЫБРАНО') !== -1) isBold = true;
+      if (status.indexOf('ХОЗЯЙСТВО') !== -1) isBold = true;
     }
 
     var div = document.createElement('div');
@@ -529,7 +710,14 @@
   }
 
   function logStatus(item, status, details) {
-    state.log.push({ 'Внутрихозяйственный номер': item.number, 'Кличка (из Excel)': item.name, Статус: status, Детали: details || '', Время: new Date().toLocaleString('ru-RU') });
+    state.log.push({
+      'Внутрихозяйственный номер': item.number,
+      'Кличка (из Excel)': item.name,
+      Статус: status,
+      Детали: details || '',
+      Хозяйство: detectFacilityName() || '',
+      Время: new Date().toLocaleString('ru-RU')
+    });
     updateLiveLog(item.number, status);
   }
 
@@ -582,11 +770,11 @@
 
   function downloadLog() {
     if (typeof XLSX === 'undefined') { alert('Библиотека XLSX не доступна.'); return; }
-    var rows = state.log.length ? state.log : [{ Статус: 'Лог пуст', Время: new Date().toLocaleString('ru-RU') }];
+    var rows = state.log.length ? state.log : [{ Статус: 'Лог пуст', Хозяйство: detectFacilityName() || '', Время: new Date().toLocaleString('ru-RU') }];
     var ws = XLSX.utils.json_to_sheet(rows);
     var wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'лог');
-    var name = 'лог_хорриот_' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.xlsx';
+    var name = buildLogFilename();
     XLSX.writeFile(wb, name);
   }
 
@@ -643,6 +831,7 @@
     saveReturnRecord({
       sourceUrl: startHref,
       selectedKeepingPlace: place || null,
+      facilityName: detectFacilityName(),
       pendingAction: {
         mode: mode || 'checkpoint',
         returnUrl: startHref,
@@ -967,10 +1156,16 @@
     return { kind: 'nickname_mismatch', foundNames: allFoundNames, sampleMarkings: sampleMarkings.slice(0, 5), pagesChecked: pagesChecked };
   }
 
-  function isAlreadyInInventory(guid) {
-    if (!guid) return false;
-    if (typeof HERRIOT_ADDED !== 'undefined' && HERRIOT_ADDED[guid] === true) return true;
-    return !!document.querySelector('#tbodyAnimalList tr[data-guid="' + guid + '"]');
+  function isAlreadyInInventory(guid, number) {
+    if (guid) {
+      if (typeof HERRIOT_ADDED !== 'undefined' && HERRIOT_ADDED[guid] === true) return true;
+      if (document.querySelector('#tbodyAnimalList tr[data-guid="' + guid + '"]')) return true;
+    }
+    if (number) {
+      var existing = collectExistingInventorySet();
+      if (existing[norm(number)]) return true;
+    }
+    return false;
   }
 
   async function clickAddAndWait() {
@@ -989,15 +1184,51 @@
     }, CFG.addTimeoutMs, 'Таймаут добавления животного').then(function () { return humanSleep(400, 800); });
   }
 
+  async function searchWithNotFoundRetries(item) {
+    var maxRetries = Math.max(0, Number(CFG.notFoundRetries || 0));
+    var attemptsMade = 0;
+    var pick = null;
+
+    while (true) {
+      attemptsMade++;
+      await searchByMarkingNumber(item.number);
+      pick = await findAcrossAllPages(item.name, item.number, function (pageNo, pagesChecked) {
+        var retryTag = attemptsMade > 1 ? ', повтор ' + (attemptsMade - 1) + '/' + maxRetries : '';
+        setStatus('Ищу: ' + item.number + ' / ' + (item.name || '—') + ' (стр. ' + pageNo + ', просмотрено: ' + pagesChecked + retryTag + ')');
+      });
+
+      if (pick.kind !== 'not_found' || state.stopRequested || attemptsMade > maxRetries) {
+        if (pick) pick.searchAttempts = attemptsMade;
+        return pick;
+      }
+
+      var delayMs = Math.max(200, Number(CFG.notFoundRetryDelayMs || 1200));
+      setStatus('Не найдено, повтор поиска ' + attemptsMade + '/' + maxRetries + ' через ' + delayMs + ' мс…');
+      await humanSleep(delayMs, delayMs + 300);
+    }
+  }
+
   async function processOne(item) {
+    if (item && item._precheckedInInventory) {
+      return;
+    }
+    if (isAlreadyInInventory('', item.number)) {
+      state.skip++;
+      logStatus(item, 'Уже в описи', 'Найдено в #tbodyAnimalList перед поиском');
+      return;
+    }
     await ensureDialogOpen();
-    if (!isKeepingPlaceSelected()) throw new Error('ХОЗЯЙСТВО НЕ ВЫБРАНО');
-    await searchByMarkingNumber(item.number);
-    var pick = await findAcrossAllPages(item.name, item.number, function (pageNo, pagesChecked) {
-      setStatus('Ищу: ' + item.number + ' / ' + (item.name || '—') + ' (стр. ' + pageNo + ', просмотрено: ' + pagesChecked + ')');
-    });
+    var placeCheck = checkKeepingPlaceState();
+    if (!placeCheck.ok) throw new Error(placeCheck.reason || 'ХОЗЯЙСТВО НЕ ВЫБРАНО');
+
+    var pick = await searchWithNotFoundRetries(item);
     if (pick.kind === 'stopped') { state.skip++; logStatus(item, 'Остановлено', 'Остановка во время просмотра страниц'); return; }
-    if (pick.kind === 'not_found') { state.fail++; logStatus(item, 'Не найдено', (pick.details || 'Поиск ничего не вернул') + (pick.pagesChecked ? '; страниц просмотрено: ' + pick.pagesChecked : '')); return; }
+    if (pick.kind === 'not_found') {
+      state.fail++;
+      var attemptsInfo = pick.searchAttempts > 1 ? '; попыток поиска: ' + pick.searchAttempts : '';
+      logStatus(item, 'Не найдено', (pick.details || 'Поиск ничего не вернул') + (pick.pagesChecked ? '; страниц просмотрено: ' + pick.pagesChecked : '') + attemptsInfo);
+      return;
+    }
     if (pick.kind === 'nickname_mismatch') {
       state.fail++;
       logStatus(item, 'Кличка не совпала', 'Найдены клички: ' + (pick.foundNames.length ? pick.foundNames.join(', ') : '(пусто)') + (pick.sampleMarkings && pick.sampleMarkings.length ? '; маркировки: ' + pick.sampleMarkings.join(' | ') : '') + (pick.pagesChecked ? '; страниц просмотрено: ' + pick.pagesChecked : ''));
@@ -1008,10 +1239,11 @@
     if (!checkbox) { state.fail++; logStatus(item, 'Ошибка', 'В строке результата нет чекбокса'); return; }
     var guid = checkbox.value;
     var detailsExtra = [];
+    if (pick.searchAttempts && pick.searchAttempts > 1) detailsExtra.push('найдено с попытки #' + pick.searchAttempts);
     if (pick.multi) detailsExtra.push('найдено несколько строк с совпадающей кличкой — взята первая');
     if (pick.warn) detailsExtra.push(pick.warn);
     if (pick.foundName) detailsExtra.push('кличка в Хорриот: ' + pick.foundName);
-    if (isAlreadyInInventory(guid)) { state.skip++; logStatus(item, 'Уже в описи', detailsExtra.concat(['guid: ' + guid]).join('; ')); return; }
+    if (isAlreadyInInventory(guid, item.number)) { state.skip++; logStatus(item, 'Уже в описи', detailsExtra.concat(['guid: ' + guid]).join('; ')); return; }
     if (checkbox.checked) { state.skip++; logStatus(item, 'Галочка уже стоит', detailsExtra.concat(['guid: ' + guid, 'галочку не снимали']).join('; ')); return; }
     await humanClick(checkbox);
     checkbox.checked = true;
@@ -1038,7 +1270,7 @@
     if (state.running) return;
     if (!state.animals.length) { alert('Сначала загрузите Excel.'); return; }
     var resuming = !!(options && options.resume);
-    var keepProgress = resuming || (state.index > 0 && state.index < state.animals.length);
+    var keepProgress = resuming || (state.index > 0 && state.index < state.animals.length) || state.log.length > 0;
 
     state.running = true;
     state.stopRequested = false;
@@ -1073,14 +1305,16 @@
         await tryRestoreKeepingPlace(state.selectedKeepingPlace);
       }
 
-      if (!isKeepingPlaceSelected()) {
-        updateLiveLog('', 'ХОЗЯЙСТВО НЕ ВЫБРАНО');
-        setStatus('ХОЗЯЙСТВО НЕ ВЫБРАНО. Выберите хозяйство и нажмите Старт.');
+      var placeCheck = checkKeepingPlaceState();
+      if (!placeCheck.ok) {
+        updateLiveLog('', placeCheck.reason || 'ХОЗЯЙСТВО НЕ ВЫБРАНО');
+        setStatus((placeCheck.reason || 'ХОЗЯЙСТВО НЕ ВЫБРАНО') + '. Проверьте выбор хозяйства и нажмите Старт.');
         saveSessionToStorage({ pendingAction: null });
         return;
       }
 
       state.selectedKeepingPlace = readCurrentKeepingPlace();
+      state.facilityName = detectFacilityName();
       saveSessionToStorage({ pendingAction: null });
 
       for (var i = state.index; i < state.animals.length; i++) {
@@ -1092,18 +1326,27 @@
         state.index = i;
         setProgress();
         var item = state.animals[i];
+
+        if (item._precheckedInInventory) {
+          state.index = i + 1;
+          setProgress();
+          saveSessionToStorage({ pendingAction: null });
+          continue;
+        }
+
         setStatus('Ищу: ' + item.number + ' / ' + (item.name || '—'));
         try {
           await processOne(item);
         } catch (e) {
-          if (e && e.message === 'ХОЗЯЙСТВО НЕ ВЫБРАНО') {
-            updateLiveLog('', 'ХОЗЯЙСТВО НЕ ВЫБРАНО');
-            setStatus('ХОЗЯЙСТВО НЕ ВЫБРАНО. Выберите хозяйство и нажмите Старт.');
+          var errMsg = (e && e.message) || String(e);
+          if (errMsg.indexOf('ХОЗЯЙСТВО') !== -1 || errMsg.indexOf('ВЫБРАНО ДРУГОЕ ХОЗЯЙСТВО') !== -1) {
+            updateLiveLog('', errMsg);
+            setStatus(errMsg + '. Проверьте хозяйство и нажмите Старт.');
             saveSessionToStorage({ pendingAction: null });
             return;
           }
           state.fail++;
-          logStatus(item, 'Ошибка', (e && e.message) || String(e));
+          logStatus(item, 'Ошибка', errMsg);
           console.error(e);
         }
         state.index = i + 1;
@@ -1170,7 +1413,7 @@
 
     var html = '';
     html += '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">';
-    html += '<div style="font-weight:700;font-size:' + (metrics.fontSize + 1) + 'px;">Меркурий ← Excel (v0.2.0)</div>';
+    html += '<div style="font-weight:700;font-size:' + (metrics.fontSize + 1) + 'px;">Меркурий ← Excel (v0.2.1)</div>';
     html += '<div style="display:flex;gap:4px;align-items:center;">';
     html += '<button id="haa-toggle" type="button" title="Свернуть / Развернуть" style="background:#8a6d3b;color:#fff;border:none;border-radius:3px;width:18px;height:18px;font-size:10px;font-weight:bold;cursor:pointer;padding:0;line-height:1;">' + (state.minimized ? '+' : '_') + '</button>';
     html += '<a href="https://vk.me/osievich" target="_blank" title="Связаться с автором" style="display:inline-flex;justify-content:center;align-items:center;width:16px;height:16px;background:#8a6d3b;color:#fff;border-radius:50%;font-size:10px;font-weight:bold;text-decoration:none;">?</a>';
@@ -1272,10 +1515,18 @@
         state.skip = 0;
         state.log = [];
         state.sourceUrl = window.location.href;
+        state.facilityName = detectFacilityName();
+        state.selectedKeepingPlace = readCurrentKeepingPlace();
         var liveLogEl = document.getElementById('haa-live-log');
         if (liveLogEl) liveLogEl.innerHTML = '';
-        document.getElementById('haa-file-info').textContent = 'Лист «' + res.sheetName + '»: ' + res.animals.length + ' жив.';
-        setStatus('Файл загружен. Старт.');
+
+        var alreadySkipped = applyPrecheckAlreadyInInventory();
+        document.getElementById('haa-file-info').textContent =
+          'Лист «' + res.sheetName + '»: ' + res.animals.length + ' жив.' +
+          (alreadySkipped ? ' (уже в описи: ' + alreadySkipped + ')' : '');
+        setStatus(alreadySkipped
+          ? 'Файл загружен. Пропущено уже добавленных: ' + alreadySkipped + '. Нажмите Старт.'
+          : 'Файл загружен. Старт.');
         setProgress();
         updateButtons();
         saveSessionToStorage({ pendingAction: null });
@@ -1319,6 +1570,7 @@
     state.skip = saved.skip || 0;
     state.sourceUrl = (saved.pendingAction && saved.pendingAction.returnUrl) || saved.sourceUrl || window.location.href;
     state.selectedKeepingPlace = saved.selectedKeepingPlace || null;
+    state.facilityName = saved.facilityName || detectFacilityName();
 
     CFG.pauseMs = readSavedPauseMs(saved.pauseMs || CFG.pauseMs);
     CFG.autoSaveEvery = readSavedAutoSaveEvery(typeof saved.autoSaveEvery === 'number' ? saved.autoSaveEvery : CFG.autoSaveEvery);
@@ -1431,7 +1683,7 @@
     getState: function () { return state; }
   };
 
-  console.log('%cМеркурий←Excel (v0.2.0): панель справа. Загрузите xlsx и нажмите Старт.', 'color:#1b5e20;font-weight:bold;');
+  console.log('%cМеркурий←Excel (v0.2.1): панель справа. Загрузите xlsx и нажмите Старт.', 'color:#1b5e20;font-weight:bold;');
 
   function injectBundledXLSX(window) {
 /*! xlsx.js (C) 2013-present SheetJS -- http://sheetjs.com */
