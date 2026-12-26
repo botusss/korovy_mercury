@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         korovy_mercuryvetrfru
 // @namespace    mercuryvetrfru
-// @version      0.2.2
+// @version      0.2.2.1
 // @description  Автоматический поиск и добавление животных из файла Excel в ИС Меркурий
 // @author       Vit O
 // @license      MIT
@@ -894,7 +894,7 @@
         item._precheckedInInventory = true;
         skippedCount++;
         state.skip++;
-        logStatus(item, 'Уже в описи', 'Найдено в #tbodyAnimalList при загрузке файла');
+        logStatus(item, 'Уже в описи', 'Есть в списке животных документа (проверено при загрузке файла)');
       }
     }
     return skippedCount;
@@ -1023,7 +1023,6 @@
       'Кличка (из Excel)': name,
       Статус: status,
       Детали: details || '',
-      Хозяйство: detectFacilityName() || '',
       Время: new Date().toLocaleString('ru-RU')
     };
     state.log.push(row);
@@ -1102,7 +1101,7 @@
 
   function downloadLog() {
     if (typeof XLSX === 'undefined') { alert('Библиотека XLSX не доступна.'); return; }
-    var rows = state.log.length ? state.log : [{ Статус: 'Лог пуст', Хозяйство: detectFacilityName() || '', Время: new Date().toLocaleString('ru-RU') }];
+    var rows = state.log.length ? state.log : [{ 'Внутрихозяйственный номер': '—', 'Кличка (из Excel)': '—', Статус: 'Лог пуст', Детали: '', Время: new Date().toLocaleString('ru-RU') }];
     var ws = XLSX.utils.json_to_sheet(rows);
     var wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'лог');
@@ -1861,7 +1860,7 @@
     }
     if (isAlreadyInInventory('', item.number)) {
       state.skip++;
-      logStatus(item, 'Уже в описи', 'Найдено в #tbodyAnimalList перед поиском');
+      logStatus(item, 'Уже в описи', 'Есть в списке животных документа (проверено перед поиском)');
       return;
     }
     await ensureDialogOpen();
@@ -1901,7 +1900,7 @@
     if (pick.foundName) detailsExtra.push('кличка в Хорриот: ' + pick.foundName);
     if (isAlreadyInInventory(guid, item.number)) {
       state.skip++;
-      logStatus(item, 'Уже в описи', detailsExtra.concat(['guid: ' + guid]).join('; '));
+      logStatus(item, 'Уже в описи', detailsExtra.join('; '));
       return;
     }
 
@@ -1918,7 +1917,7 @@
     var addOutcome = await addSelectedAndVerify(guid, item.number);
     if (addOutcome.kind === 'added') {
       state.ok++;
-      logStatus(item, 'Добавлено', detailsExtra.concat(['guid: ' + guid]).join('; '));
+      logStatus(item, 'Добавлено', detailsExtra.join('; '));
       return;
     }
     if (addOutcome.kind === 'stopped') {
@@ -1938,9 +1937,9 @@
     state.fail++;
     if (addOutcome.kind === 'not_added') {
       logStatus(item, 'Не добавлено', (addOutcome.details || 'Животное не появилось в описи') +
-        (detailsExtra.length ? '; ' + detailsExtra.join('; ') : '') + '; guid: ' + guid);
+        (detailsExtra.length ? '; ' + detailsExtra.join('; ') : ''));
     } else {
-      logStatus(item, 'Ошибка', (addOutcome.details || 'Ошибка добавления') + '; guid: ' + guid);
+      logStatus(item, 'Ошибка', (addOutcome.details || 'Ошибка добавления'));
     }
   }
 
