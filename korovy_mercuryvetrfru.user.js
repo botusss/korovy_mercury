@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         korovy_mercuryvetrfru
 // @namespace    mercuryvetrfru
-// @version      0.2.1
+// @version      0.2.2
 // @description  Автоматический поиск и добавление животных из файла Excel в ИС Меркурий
 // @author       Vit O
 // @license      MIT
@@ -21,21 +21,24 @@
     searchTimeoutMs: 60000,
     addTimeoutMs: 90000,
     saveTimeoutMs: 45000,
-    maxPages: 100,
-    pagePauseMs: 800,
+    keepingPlaceWaitMs: 15000,
+    maxPages: 500,
+    pagePauseMs: 200,
     notFoundRetries: 2,
     notFoundRetryDelayMs: 1200,
     maxReturnAttempts: 10,
-    returnDelayMs: 3500,
-    returnDelayStepMs: 700,
+    returnDelayMs: 500,
+    returnDelayStepMs: 300,
     returnMaxAgeMs: 30 * 60 * 1000,
     operatorUiPath: '/gve/operatorui',
     returnStorageKey: 'haa_return_pending_v1',
     noticeUrl: 'https://gist.githubusercontent.com/botusss/e00872cc7cf13b9bae098ec643b61aa8/raw/notice.json',
     noticeCacheKey: 'haa_notice_cache_v1',
-    sessionKeyPrefix: 'haa_session_v1_',
     autosaveStorageKey: 'haa_autosave_every_v1',
-    pauseStorageKey: 'haa_pause_ms_v1'
+    pauseStorageKey: 'haa_pause_ms_v1',
+    excelSnapshotKey: 'haa_excel_snapshot_v1',
+    massPendingKey: 'haa_mass_fill_pending_v1',
+    panelPosKey: 'haa_panel_pos_v1'
   };
 
   var isMinimizedStored = localStorage.getItem('haa_panel_minimized') === 'true';
@@ -112,33 +115,16 @@
     };
   }
 
-  function getSessionKeyForUrl(urlStr) {
-    var target = urlStr || window.location.href;
-    var base = window.location.origin + window.location.pathname;
-    try {
-      var u = new URL(target, window.location.origin);
-      base = u.origin + u.pathname;
-      var docId = u.searchParams.get('vetDocument') || u.searchParams.get('id') || u.searchParams.get('documentId') || u.searchParams.get('uuid') || '';
-      if (docId) base += '?doc=' + docId;
-    } catch (e) {}
-    return CFG.sessionKeyPrefix + encodeURIComponent(base);
-  }
-
-  function getSessionKey() {
-    return getSessionKeyForUrl(state.sourceUrl || window.location.href);
-  }
-
   function loadReturnRecord() {
     try {
       var raw = localStorage.getItem(CFG.returnStorageKey);
       if (!raw) return null;
       var parsed = JSON.parse(raw);
-      if (!parsed || !parsed.pendingAction || !Array.isArray(parsed.animals)) return null;
+      if (!parsed || !Array.isArray(parsed.animals) || !parsed.animals.length) return null;
       if (parsed.savedAt && (Date.now() - parsed.savedAt > CFG.returnMaxAgeMs)) {
         localStorage.removeItem(CFG.returnStorageKey);
         return null;
       }
-      parsed._storageKey = CFG.returnStorageKey;
       parsed._isReturnRecord = true;
       return parsed;
     } catch (e) {
@@ -149,9 +135,13 @@
   function saveReturnRecord(payload) {
     try {
       var currentPlace = readCurrentKeepingPlace();
-      if (currentPlace) state.selectedKeepingPlace = currentPlace;
-      var fac = detectFacilityName();
-      if (fac) state.facilityName = fac;
+      if (currentPlace) {
+        var hasBaseline = !!(state.selectedKeepingPlace &&
+          (state.selectedKeepingPlace.value || state.selectedKeepingPlace.text || state.selectedKeepingPlace.enterprise));
+        if (!hasBaseline) state.selectedKeepingPlace = currentPlace;
+        var fac = detectFacilityName();
+        if (fac) state.facilityName = fac;
+      }
 
       var record = Object.assign({
         savedAt: Date.now(),
@@ -180,6 +170,65 @@
     } catch (e) {}
   }
 
+  function saveExcelSnapshot(res, sourceUrl) {
+    try {
+      var animals = (res.animals || []).map(function (a) {
+        return { number: a.number, name: a.name || '', weightKg: a.weightKg || null };
+      });
+      localStorage.setItem(CFG.excelSnapshotKey, JSON.stringify({
+        savedAt: Date.now(),
+        sheet: res.sheetName || 'Excel',
+        sourceUrl: sourceUrl || '',
+        weightColumn: res.weightColumn || '',
+        weightCount: res.weightCount || 0,
+        animals: animals
+      }));
+    } catch (e) {
+      console.warn('Не удалось сохранить данные Excel для массы:', e);
+    }
+  }
+
+  function hasExcelSnapshot() {
+    try {
+      return !!localStorage.getItem(CFG.excelSnapshotKey);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function loadExcelSnapshot() {
+    try {
+      var raw = localStorage.getItem(CFG.excelSnapshotKey);
+      if (!raw) return null;
+      var parsed = JSON.parse(raw);
+      if (!parsed || !Array.isArray(parsed.animals) || !parsed.animals.length) return null;
+      return parsed;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function saveMassPending(data) {
+    try {
+      localStorage.setItem(CFG.massPendingKey, JSON.stringify(data || {}));
+    } catch (e) {}
+  }
+
+  function loadMassPending() {
+    try {
+      var raw = localStorage.getItem(CFG.massPendingKey);
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function clearMassPending() {
+    try {
+      localStorage.removeItem(CFG.massPendingKey);
+    } catch (e) {}
+  }
+
   function getKeepingSelectElement() {
     return document.getElementById('herriot-keeping-place-select');
   }
@@ -201,23 +250,83 @@
     return res;
   }
 
+  function getOptionForKeepingValue(selectEl, value) {
+    if (!selectEl || !selectEl.options) return null;
+    var want = String(value || '').trim();
+    if (!want) return null;
+    for (var i = 0; i < selectEl.options.length; i++) {
+      if (String(selectEl.options[i].value || '').trim() === want) return selectEl.options[i];
+    }
+    return null;
+  }
+
+  function keepingPlaceFromOption(opt, value) {
+    if (!opt) return null;
+    var optVal = String(value != null ? value : (opt.value || '')).trim();
+    if (!isValidKeepingOptionValue(optVal)) return null;
+    return {
+      value: optVal,
+      text: String(opt.textContent || '').replace(/\s+/g, ' ').trim(),
+      enterprise: String(opt.getAttribute('data-enterprise') || '').replace(/\s+/g, ' ').trim()
+    };
+  }
+
   function isKeepingPlaceSelected() {
     var keeping = getKeepingSelectElement();
     if (!keeping) return false;
-    return isValidKeepingOptionValue(keeping.value);
+    return isValidKeepingOptionValue(keeping.value) && !!getOptionForKeepingValue(keeping, keeping.value);
   }
 
   function readCurrentKeepingPlace() {
     var keeping = getKeepingSelectElement();
     if (!keeping || !isKeepingPlaceSelected()) return null;
-    var opt = keeping.options && keeping.selectedIndex >= 0 ? keeping.options[keeping.selectedIndex] : null;
-    var enterpriseAttr = opt ? String(opt.getAttribute('data-enterprise') || '').replace(/\s+/g, ' ').trim() : '';
-    var optText = opt ? String(opt.textContent || '').replace(/\s+/g, ' ').trim() : '';
-    return {
-      value: String(keeping.value).trim(),
-      text: optText,
-      enterprise: enterpriseAttr
-    };
+    var opt = getOptionForKeepingValue(keeping, keeping.value);
+    return keepingPlaceFromOption(opt, keeping.value);
+  }
+
+  function applyKeepingPlaceHiddenFields(opt) {
+    if (!opt) return false;
+    var val = String(opt.value || '').trim();
+    if (!isValidKeepingOptionValue(val)) return false;
+    var inputSel = opt.getAttribute('data-input') || '#herriot-keeping-place-guid';
+    var hidden = document.querySelector(inputSel);
+    if (!hidden) return false;
+    hidden.value = val;
+    var regionEl = document.getElementById('herriot-region');
+    var regionVal = opt.getAttribute('data-region');
+    if (regionEl && regionVal) regionEl.value = regionVal;
+    return true;
+  }
+
+  function isKeepingPlaceConsistent(place) {
+    if (!place || !place.value) return false;
+    var keeping = getKeepingSelectElement();
+    var opt = getOptionForKeepingValue(keeping, place.value);
+    if (!opt) return false;
+    var inputSel = opt.getAttribute('data-input') || '#herriot-keeping-place-guid';
+    var hidden = document.querySelector(inputSel);
+    if (!hidden || String(hidden.value || '').trim() !== String(place.value).trim()) return false;
+    var regionEl = document.getElementById('herriot-region');
+    var regionVal = opt.getAttribute('data-region');
+    if (regionEl && regionVal && String(regionEl.value || '').trim() !== String(regionVal).trim()) return false;
+    return true;
+  }
+
+  function isSameKeepingPlace(a, b) {
+    if (!a || !b) return false;
+    if (a.value && b.value) return String(a.value).trim() === String(b.value).trim();
+    if (a.enterprise && b.enterprise) return norm(a.enterprise) === norm(b.enterprise);
+    return !!norm(a.text) && norm(a.text) === norm(b.text);
+  }
+
+  async function waitForKeepingPlaceOptions(timeoutMs) {
+    var start = Date.now();
+    while (Date.now() - start <= timeoutMs) {
+      var keeping = getKeepingSelectElement();
+      if (getValidKeepingOptions(keeping).length > 0) return true;
+      await humanSleep(120, 200);
+    }
+    return false;
   }
 
   function detectFacilityName() {
@@ -241,143 +350,100 @@
     return state.facilityName || '';
   }
 
-  function checkKeepingPlaceState() {
-    var keeping = getKeepingSelectElement();
-    var validOpts = getValidKeepingOptions(keeping);
-    var selected = isKeepingPlaceSelected();
-
-    if (!keeping) {
-      return {
-        ok: true,
-        warning: '',
-        reason: ''
-      };
-    }
-
-    if (!selected) {
-      if (validOpts.length > 1) {
-        return {
-          ok: false,
-          reason: 'ХОЗЯЙСТВО НЕ ВЫБРАНО (доступно вариантов: ' + validOpts.length + ')'
-        };
-      }
-      return {
-        ok: false,
-        reason: 'ХОЗЯЙСТВО НЕ ВЫБРАНО'
-      };
-    }
-
-    var current = readCurrentKeepingPlace();
-    if (state.selectedKeepingPlace && state.selectedKeepingPlace.value && current && current.value !== state.selectedKeepingPlace.value) {
-      return {
-        ok: false,
-        reason: 'ВЫБРАНО ДРУГОЕ ХОЗЯЙСТВО (' + (current.text || current.value) + ')'
-      };
-    }
-
-    return {
-      ok: true,
-      warning: validOpts.length > 1 ? 'В списке несколько хозяйств (' + validOpts.length + '), проверено выбранное' : '',
-      reason: ''
-    };
-  }
-
   async function tryRestoreKeepingPlace(savedPlace) {
-    if (!savedPlace || (!savedPlace.value && !savedPlace.text)) return isKeepingPlaceSelected();
+    if (!savedPlace || (!savedPlace.value && !savedPlace.text && !savedPlace.enterprise)) return false;
+    var loaded = await waitForKeepingPlaceOptions(CFG.keepingPlaceWaitMs);
     var keeping = getKeepingSelectElement();
     if (!keeping || !keeping.options) return false;
+    var validOpts = getValidKeepingOptions(keeping);
+    if (!loaded && !validOpts.length) return false;
 
-    var matchedValue = '';
-    for (var i = 0; i < keeping.options.length; i++) {
-      var opt = keeping.options[i];
-      var optVal = String(opt.value || '').trim();
-      var optText = String(opt.textContent || '').replace(/\s+/g, ' ').trim();
-      if (!isValidKeepingOptionValue(optVal)) continue;
-      if (savedPlace.value && optVal === savedPlace.value) {
-        matchedValue = optVal;
-        break;
-      }
-      if (!matchedValue && savedPlace.text && optText === savedPlace.text) {
-        matchedValue = optVal;
+    var matchedOpt = null;
+    var wantVal = String(savedPlace.value || '').trim();
+    if (wantVal) matchedOpt = getOptionForKeepingValue(keeping, wantVal);
+    if (!matchedOpt && savedPlace.enterprise) {
+      var wantEnterprise = norm(savedPlace.enterprise);
+      for (var e = 0; e < validOpts.length; e++) {
+        if (norm(validOpts[e].getAttribute('data-enterprise')) === wantEnterprise) {
+          matchedOpt = validOpts[e];
+          break;
+        }
       }
     }
+    if (!matchedOpt && savedPlace.text) {
+      var wantText = norm(savedPlace.text);
+      for (var t = 0; t < validOpts.length; t++) {
+        if (norm(validOpts[t].textContent) === wantText) {
+          matchedOpt = validOpts[t];
+          break;
+        }
+      }
+    }
+    if (!matchedOpt) return false;
 
-    if (!matchedValue) return false;
-
-    keeping.value = matchedValue;
-    keeping.dispatchEvent(new Event('change', { bubbles: true }));
-    if (typeof $ !== 'undefined') $(keeping).trigger('change');
-    await waitAjaxIdle(CFG.searchTimeoutMs).catch(function () {});
-    await humanSleep(250, 450);
-    return isKeepingPlaceSelected();
-  }
-
-  function saveSessionToStorage(extra, explicitKey) {
+    var matchedValue = String(matchedOpt.value).trim();
+    var beforeSig = getResultsSignature();
+    var origSearch = window.searchInHerriot;
     try {
-      var currentPlace = readCurrentKeepingPlace();
-      if (currentPlace) state.selectedKeepingPlace = currentPlace;
-      var fac = detectFacilityName();
-      if (fac) state.facilityName = fac;
-
-      var targetKey = explicitKey || getSessionKey();
-      var payload = Object.assign({
-        savedAt: Date.now(),
-        sourceUrl: state.sourceUrl || window.location.href,
-        animals: state.animals,
-        log: state.log,
-        index: state.index,
-        ok: state.ok,
-        fail: state.fail,
-        skip: state.skip,
-        pauseMs: CFG.pauseMs,
-        autoSaveEvery: CFG.autoSaveEvery,
-        selectedKeepingPlace: state.selectedKeepingPlace,
-        facilityName: state.facilityName,
-        pendingAction: null
-      }, extra || {});
-
-      if (!isOnOperatorUi() || targetKey === CFG.returnStorageKey) {
-        localStorage.setItem(targetKey, JSON.stringify(payload));
-      }
-      if (payload.pendingAction) {
-        localStorage.setItem(CFG.returnStorageKey, JSON.stringify(payload));
-      }
-    } catch (e) {
-      console.warn('Не удалось сохранить состояние в localStorage:', e);
-    }
-  }
-
-  function loadSessionFromStorage() {
-    var ret = loadReturnRecord();
-    if (ret) return ret;
-
-    if (isOnOperatorUi()) {
-      return null;
-    }
-
-    try {
-      var key = getSessionKey();
-      var raw = localStorage.getItem(key);
-      if (!raw) return null;
-      var parsed = JSON.parse(raw);
-      if (!parsed || !Array.isArray(parsed.animals)) return null;
-      parsed._storageKey = key;
-      return parsed;
-    } catch (e) {
-      return null;
-    }
-  }
-
-  function clearSessionFromStorage(explicitKey) {
-    try {
-      if (explicitKey) {
-        localStorage.removeItem(explicitKey);
+      if (typeof $ !== 'undefined') {
+        if (typeof origSearch === 'function') window.searchInHerriot = function () {};
+        $(keeping).val(matchedValue).trigger('change');
       } else {
-        localStorage.removeItem(getSessionKey());
-        localStorage.removeItem(getSessionKeyForUrl(window.location.href));
+        keeping.value = matchedValue;
+        keeping.dispatchEvent(new Event('change', { bubbles: true }));
       }
-      clearReturnRecord();
-    } catch (e) {}
+    } finally {
+      if (typeof origSearch === 'function') window.searchInHerriot = origSearch;
+    }
+    applyKeepingPlaceHiddenFields(getOptionForKeepingValue(keeping, matchedValue));
+    await humanSleep(120, 220);
+    if (isAjaxBusy()) {
+      await waitSearchSettled(beforeSig, CFG.searchTimeoutMs).catch(function () {});
+      await waitAjaxIdle(CFG.searchTimeoutMs).catch(function () {});
+    }
+    var restored = readCurrentKeepingPlace();
+    return !!(restored && restored.value === matchedValue && isKeepingPlaceConsistent(restored));
+  }
+
+  async function ensureKeepingPlaceSelected() {
+    var loaded = await waitForKeepingPlaceOptions(CFG.keepingPlaceWaitMs);
+    var saved = state.selectedKeepingPlace;
+    var selected = readCurrentKeepingPlace();
+
+    if (selected) {
+      if (!isKeepingPlaceConsistent(selected)) {
+        var opt = getOptionForKeepingValue(getKeepingSelectElement(), selected.value);
+        if (opt) applyKeepingPlaceHiddenFields(opt);
+        selected = readCurrentKeepingPlace();
+      }
+      if (!selected || !isKeepingPlaceConsistent(selected)) {
+        throw new Error('ХОЗЯЙСТВО НЕ ВЫБРАНО: выбранное хозяйство не подтвердилось в скрытых полях формы');
+      }
+      if (!saved || (!saved.value && !saved.text && !saved.enterprise)) {
+        state.selectedKeepingPlace = selected;
+        return selected;
+      }
+      if (!isSameKeepingPlace(selected, saved)) {
+        throw new Error('ВЫБРАНО ДРУГОЕ ХОЗЯЙСТВО (' + (selected.text || selected.value) + ')');
+      }
+      state.selectedKeepingPlace = selected;
+      return selected;
+    }
+
+    if (saved && (saved.value || saved.text || saved.enterprise)) {
+      var label = saved.text || saved.enterprise || saved.value;
+      setStatus('Выбираю хозяйство: ' + label + '…');
+      var restoredOk = await tryRestoreKeepingPlace(saved);
+      if (restoredOk) {
+        var restored = readCurrentKeepingPlace();
+        if (restored) {
+          state.selectedKeepingPlace = restored;
+          return restored;
+        }
+      }
+      throw new Error('ХОЗЯЙСТВО НЕ ВЫБРАНО: не удалось восстановить «' + label + '»' + (loaded ? '' : ' (список хозяйств не загрузился)'));
+    }
+    throw new Error('ХОЗЯЙСТВО НЕ ВЫБРАНО');
   }
 
   function normalizeNoticeData(raw) {
@@ -514,6 +580,22 @@
     input.blur();
   }
 
+  async function fastType(input, text) {
+    if (!input) return;
+    input.focus();
+    var proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
+    var desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+    var setVal = desc && desc.set ? function (v) { desc.set.call(input, v); } : function (v) { input.value = v; };
+    setVal('');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await humanSleep(40, 90);
+    setVal(String(text == null ? '' : text));
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    input.blur();
+    await humanSleep(60, 120);
+  }
+
   function norm(s) {
     return String(s == null ? '' : s).replace(/\u00a0/g, ' ').trim().toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ');
   }
@@ -575,6 +657,61 @@
     return -1;
   }
 
+  function normHeaderLoose(h) {
+    return norm(h).replace(/[.,:;*()[\]«»"'`№]/g, ' ').replace(/\s+/g, ' ').trim();
+  }
+
+  function findWeightColumn(headers) {
+    var exact = [
+      'живая масса кг', 'живая масса', 'живой вес', 'вес кг', 'вес животного',
+      'масса кг', 'масса животного', 'вес', 'масса'
+    ];
+    for (var p = 0; p < exact.length; p++) {
+      for (var i = 0; i < headers.length; i++) {
+        if (normHeaderLoose(headers[i]) === exact[p]) return i;
+      }
+    }
+    for (var j = 0; j < headers.length; j++) {
+      var hj = normHeaderLoose(headers[j]);
+      if (!hj) continue;
+      if (/суммарн|общ|средн|тары|брутто|нетто|удой|привес|количеств|голов/.test(hj)) continue;
+      if (/(^|\s)(масса|вес)(\s|$)/.test(hj)) return j;
+    }
+    return -1;
+  }
+
+  function parseWeightNumber(v) {
+    if (v == null) return null;
+    var s = String(v).replace(/\u00a0/g, ' ').replace(/\s+/g, '').replace(/,/g, '.');
+    s = s.replace(/[^0-9.\-]/g, '');
+    if (!s || s === '.' || s === '-') return null;
+    var num = Number(s);
+    if (!isFinite(num) || num <= 0) return null;
+    return num;
+  }
+
+  function detectWeightUnit(parsedValues) {
+    var nums = [];
+    for (var i = 0; i < parsedValues.length; i++) {
+      if (parsedValues[i] != null) nums.push(parsedValues[i]);
+    }
+    if (!nums.length) return 'kg';
+    nums.sort(function (a, b) { return a - b; });
+    var median = nums[Math.floor(nums.length / 2)];
+    return median < 30 ? 'centner' : 'kg';
+  }
+
+  function weightToKg(num, columnUnit) {
+    if (num == null) return null;
+    var asKg = num;
+    var asCentners = num * 100;
+    var kgOk = asKg >= 10 && asKg <= 1500;
+    var centOk = asCentners >= 10 && asCentners <= 1500;
+    if (kgOk && !centOk) return Math.round(asKg);
+    if (centOk && !kgOk) return Math.round(asCentners);
+    return Math.round(columnUnit === 'centner' ? asCentners : asKg);
+  }
+
   function extractRowInventoryNumbers(tr) {
     var numbers = [];
     function addVal(v) {
@@ -621,11 +758,137 @@
     return set;
   }
 
+  function formatRowNumbers(rows) {
+    if (!rows || !rows.length) return '';
+    if (rows.length === 1) return 'строка ' + rows[0];
+    if (rows.length === 2) return 'строки ' + rows[0] + ' и ' + rows[1];
+    return 'строки ' + rows.slice(0, -1).join(', ') + ' и ' + rows[rows.length - 1];
+  }
+
+  function pluralTimes(n) {
+    var mod10 = n % 10;
+    var mod100 = n % 100;
+    if (mod10 === 1 && mod100 !== 11) return 'раз';
+    if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return 'раза';
+    return 'раз';
+  }
+
+  function analyzeExcelDuplicates() {
+    var groups = {};
+    var order = [];
+    for (var i = 0; i < state.animals.length; i++) {
+      var item = state.animals[i];
+      var key = norm(item.number);
+      if (!key) continue;
+      if (!groups[key]) {
+        groups[key] = [];
+        order.push(key);
+      }
+      groups[key].push(item);
+    }
+
+    var duplicateGroups = [];
+    var duplicateRows = 0;
+    for (var k = 0; k < order.length; k++) {
+      var group = groups[order[k]];
+      if (group.length > 1) {
+        duplicateGroups.push(group);
+        duplicateRows += group.length - 1;
+      }
+    }
+
+    var sheetTitle = (state.animals[0] && state.animals[0].sheet) || 'Excel';
+    var baseSummary = 'Excel «' + sheetTitle + '»: строк ' + state.animals.length +
+      ', уникальных инвентарных номеров ' + order.length;
+
+    if (!duplicateGroups.length) {
+      return { groupsCount: 0, duplicateRows: 0, skippedCount: 0 };
+    }
+
+    var summaryDetails = baseSummary + ', дублей (повторных строк) ' + duplicateRows +
+      ' в ' + duplicateGroups.length + ' номер' + (duplicateGroups.length === 1 ? 'е' : 'ах') +
+      '. Полный список — в Excel-логе.';
+    appendLogEntry('—', '—', 'Проверка Excel', summaryDetails);
+    updateLiveLog('—', 'Проверка Excel', summaryDetails);
+
+    var skippedCount = 0;
+    var liveGroupsShown = 0;
+    var LIVE_GROUP_LIMIT = 10;
+    for (var g = 0; g < duplicateGroups.length; g++) {
+      var grp = duplicateGroups[g];
+      var rows = grp.map(function (it) { return it.row; });
+      var variantByKey = {};
+      var variantOrder = [];
+      var skippedRows = [];
+
+      for (var m = 0; m < grp.length; m++) {
+        var it = grp[m];
+        var nk = norm(it.name);
+        var rawName = String(it.name || '').replace(/\s+/g, ' ').trim();
+        var displayName = rawName || '(пустая кличка)';
+
+        if (Object.prototype.hasOwnProperty.call(variantByKey, nk)) {
+          var firstVariant = variantByKey[nk];
+          it._duplicateSkippedAtLoad = true;
+          it._duplicateOfRow = firstVariant.firstRow;
+          skippedRows.push(it.row);
+          skippedCount++;
+          state.skip++;
+          appendLogEntry(
+            it.number,
+            it.name,
+            'Дубль по инвентарному номеру (пропущена)',
+            'Строка ' + it.row + '; первое вхождение — строка ' + firstVariant.firstRow +
+              '; та же кличка после нормализации (' + firstVariant.displayName + ')'
+          );
+        } else {
+          variantByKey[nk] = { displayName: displayName, firstRow: it.row };
+          variantOrder.push(nk);
+        }
+      }
+
+      var variantDisplays = variantOrder.map(function (nk) { return variantByKey[nk].displayName; });
+      var timesText = grp.length + ' ' + pluralTimes(grp.length);
+      var rowsText = formatRowNumbers(rows);
+      var skippedText = '';
+      if (skippedRows.length) {
+        skippedText = '; ' + formatRowNumbers(skippedRows) +
+          (skippedRows.length === 1 ? ' пропущена' : ' пропущены');
+      }
+
+      var groupDetails;
+      if (variantOrder.length === 1) {
+        groupDetails = timesText + ', ' + rowsText + skippedText +
+          '. Клички совпадают: ' + variantDisplays[0] + '.';
+      } else {
+        groupDetails = timesText + ', ' + rowsText + '; клички различаются: ' +
+          variantDisplays.join(' / ') + '. Варианты проверяются по очереди до первого добавления' +
+          skippedText + '.';
+      }
+
+      var firstItem = grp[0];
+      appendLogEntry(firstItem.number, variantDisplays.join(' / '), 'Дубль по инвентарному номеру', groupDetails);
+      if (liveGroupsShown < LIVE_GROUP_LIMIT) {
+        liveGroupsShown++;
+        updateLiveLog(firstItem.number, 'Дубль по инвентарному номеру', groupDetails);
+      }
+    }
+
+    if (duplicateGroups.length > LIVE_GROUP_LIMIT) {
+      var note = 'Показаны первые ' + LIVE_GROUP_LIMIT + ' групп дублей из ' + duplicateGroups.length +
+        '; полный список — в Excel-логе.';
+      updateLiveLog('—', 'Проверка Excel', note);
+    }
+
+    return { groupsCount: duplicateGroups.length, duplicateRows: duplicateRows, skippedCount: skippedCount };
+  }
+
   function applyPrecheckAlreadyInInventory() {
     var existing = collectExistingInventorySet();
     var skippedCount = 0;
     for (var i = 0; i < state.animals.length; i++) {
       var item = state.animals[i];
+      if (item._duplicateSkippedAtLoad) continue;
       var key = norm(item.number);
       if (key && existing[key]) {
         item._precheckedInInventory = true;
@@ -664,30 +927,47 @@
     return 'лог_меркурий_' + stamp + '.xlsx';
   }
 
-  function updateLiveLog(number, status) {
+  function shouldLiveShowDetails(status) {
+    return status === 'Проверка Excel' ||
+      status === 'Дубль по инвентарному номеру' ||
+      status.indexOf('Сохранение не') === 0 ||
+      status.indexOf('Масса') === 0 ||
+      status === 'Не добавлено';
+  }
+
+  function updateLiveLog(number, status, details) {
     var container = document.getElementById('haa-live-log');
     if (!container) return;
     var timeStr = new Date().toLocaleTimeString('ru-RU');
     var color = '#333';
     var isBold = false;
     if (status === 'Добавлено') color = '#2e7d32';
+    else if (status === 'Дубль по инвентарному номеру' || status === 'Проверка Excel') color = '#e65100';
+    else if (status.indexOf('Масса') === 0) color = status.indexOf('не заполнена') !== -1 ? '#c62828' : '#1565c0';
     else if (status.indexOf('Уже') !== -1 || status.indexOf('стоит') !== -1) color = '#e65100';
     else if (
-      status.indexOf('ХОЗЯЙСТВО НЕ ВЫБРАНО') !== -1 ||
+      status.indexOf('ХОЗЯЙСТВО') !== -1 ||
       status.indexOf('ВЫБРАНО ДРУГОЕ ХОЗЯЙСТВО') !== -1 ||
       status.indexOf('Ошибка') !== -1 ||
       status.indexOf('Не найдено') !== -1 ||
-      status.indexOf('Кличка не совпала') !== -1
+      status.indexOf('Кличка не совпала') !== -1 ||
+      status.indexOf('Не добавлено') !== -1 ||
+      status.indexOf('Остановлено') !== -1 ||
+      status.indexOf('Сохранение не') === 0
     ) {
       color = '#c62828';
-      if (status.indexOf('ХОЗЯЙСТВО') !== -1) isBold = true;
+      if (status.indexOf('ХОЗЯЙСТВО') !== -1 || status.indexOf('ВЫБРАНО ДРУГОЕ ХОЗЯЙСТВО') !== -1 || status.indexOf('Сохранение не') === 0) isBold = true;
     }
 
     var div = document.createElement('div');
     div.style.color = color;
+    div.style.wordBreak = 'break-word';
     if (isBold) div.style.fontWeight = '700';
     div.style.marginBottom = '2px';
-    div.textContent = '[' + timeStr + '] ' + (number ? '#' + number + ': ' : '') + status;
+    var prefix = (number && number !== '—') ? '#' + number + ': ' : '';
+    var text = '[' + timeStr + '] ' + prefix + status;
+    if (details && shouldLiveShowDetails(status)) text += ' — ' + details;
+    div.textContent = text;
 
     container.appendChild(div);
     while (container.children.length > 15) {
@@ -700,25 +980,60 @@
     var container = document.getElementById('haa-live-log');
     if (!container) return;
     container.innerHTML = '';
-    var tail = state.log.slice(-15);
-    for (var i = 0; i < tail.length; i++) {
-      var row = tail[i];
-      var num = row['Внутрихозяйственный номер'] || '—';
+    var LIVE_GROUP_LIMIT = 10;
+    var totalGroups = 0;
+    for (var i = 0; i < state.log.length; i++) {
+      if (state.log[i]['Статус'] === 'Дубль по инвентарному номеру') totalGroups++;
+    }
+    var shownGroups = 0;
+    var noteAdded = false;
+    var visible = [];
+    for (var j = 0; j < state.log.length; j++) {
+      var row = state.log[j];
       var st = row['Статус'] || '';
-      updateLiveLog(num, st);
+      if (st === 'Дубль по инвентарному номеру (пропущена)') continue;
+      if (st === 'Дубль по инвентарному номеру') {
+        if (shownGroups >= LIVE_GROUP_LIMIT) {
+          if (!noteAdded) {
+            noteAdded = true;
+            visible.push({
+              'Внутрихозяйственный номер': '—',
+              'Статус': 'Проверка Excel',
+              'Детали': 'Показаны первые ' + LIVE_GROUP_LIMIT + ' групп дублей из ' + totalGroups +
+                '; полный список — в Excel-логе.'
+            });
+          }
+          continue;
+        }
+        shownGroups++;
+      }
+      visible.push(row);
+    }
+    var tail = visible.slice(-15);
+    for (var t = 0; t < tail.length; t++) {
+      var r = tail[t];
+      var num = r['Внутрихозяйственный номер'] || '—';
+      updateLiveLog(num, r['Статус'] || '', r['Детали'] || '');
     }
   }
 
-  function logStatus(item, status, details) {
-    state.log.push({
-      'Внутрихозяйственный номер': item.number,
-      'Кличка (из Excel)': item.name,
+  function appendLogEntry(number, name, status, details) {
+    var row = {
+      'Внутрихозяйственный номер': number,
+      'Кличка (из Excel)': name,
       Статус: status,
       Детали: details || '',
       Хозяйство: detectFacilityName() || '',
       Время: new Date().toLocaleString('ru-RU')
-    });
-    updateLiveLog(item.number, status);
+    };
+    state.log.push(row);
+    return row;
+  }
+
+  function logStatus(item, status, details) {
+    appendLogEntry(item.number, item.name, status, details);
+    if (status === 'Дубль по инвентарному номеру (пропущена)') return;
+    updateLiveLog(item.number, status, details);
   }
 
   function setStatus(text) {
@@ -745,6 +1060,7 @@
     var headers = matrix[0] || [];
     var numberColIdx = findNumberColumn(headers);
     var nicknameColIdx = findNicknameColumn(headers);
+    var weightColIdx = findWeightColumn(headers);
 
     if (numberColIdx === -1) {
       throw new Error('Не найден столбец с номером (ожидается "Внутрихозяйственный номер", "Бирка" и т.п., исключая "№ п/п").');
@@ -754,18 +1070,34 @@
     }
 
     var animals = [];
+    var rawParsedWeights = [];
     for (var i = 1; i < matrix.length; i++) {
       var row = matrix[i] || [];
       var number = cellText(row[numberColIdx]);
       var name = cellText(row[nicknameColIdx]);
       if (!number) continue;
       animals.push({ row: i + 1, number: number, name: name, sheet: sheetName });
+      rawParsedWeights.push(weightColIdx >= 0 ? parseWeightNumber(row[weightColIdx]) : null);
     }
 
     if (!animals.length) {
       throw new Error('На первом листе («' + sheetName + '») не найдено ни одной строки с внутрихозяйственным номером.');
     }
-    return { sheetName: sheetName, animals: animals };
+
+    var weightUnit = detectWeightUnit(rawParsedWeights);
+    var weightCount = 0;
+    for (var w = 0; w < animals.length; w++) {
+      var kg = weightColIdx >= 0 ? weightToKg(rawParsedWeights[w], weightUnit) : null;
+      animals[w].weightKg = kg;
+      if (kg) weightCount++;
+    }
+    return {
+      sheetName: sheetName,
+      animals: animals,
+      weightColumn: weightColIdx >= 0 ? String(headers[weightColIdx] || '') : '',
+      weightUnit: weightUnit,
+      weightCount: weightCount
+    };
   }
 
   function downloadLog() {
@@ -806,6 +1138,72 @@
     return !!(dialog || link);
   }
 
+  function getVetDocumentIdFromUrl(urlStr) {
+    try {
+      var u = new URL(urlStr || '', window.location.href);
+      return String(u.searchParams.get('vetDocument') || '').trim();
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function findPencilReturnUrl(sourceUrl) {
+    var wantDoc = getVetDocumentIdFromUrl(sourceUrl);
+    var links = document.querySelectorAll('a[href*="_action=modifyVetDocumentForm"]');
+    var firstAny = '';
+    var noDocLinks = [];
+    for (var i = 0; i < links.length; i++) {
+      var a = links[i];
+      var href = a.href || a.getAttribute('href') || '';
+      if (!href) continue;
+      var hasPencil = !!a.querySelector('.fa-pencil') ||
+        /редактировать\s+сведения/i.test(a.getAttribute('title') || '') ||
+        (a.classList.contains('operation-link') && /редактировать/i.test(a.textContent || ''));
+      if (!hasPencil) continue;
+      var docId = getVetDocumentIdFromUrl(href);
+      if (!wantDoc) {
+        if (!firstAny) firstAny = href;
+        continue;
+      }
+      if (docId && docId === wantDoc) return href;
+      if (!docId) {
+        noDocLinks.push(href);
+      } else if (!firstAny) {
+        firstAny = href;
+      }
+    }
+    if (wantDoc) return noDocLinks.length === 1 ? noDocLinks[0] : '';
+    return firstAny || (noDocLinks.length === 1 ? noDocLinks[0] : '');
+  }
+
+  function isVetDocumentSaveConfirmed() {
+    if (document.getElementById('contractAddForm') || canOpenHorriotDialog()) return false;
+    if (getSaveValidationError()) return false;
+    var successNodes = document.querySelectorAll('.message-success, .message.message-success');
+    for (var i = 0; i < successNodes.length; i++) {
+      var el = successNodes[i];
+      if (el.closest && el.closest('#uan-search-dialog')) continue;
+      var txt = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (/Информация\s+успешно\s+сохранена/i.test(txt)) return true;
+    }
+    var bodyText = (document.body && document.body.textContent) || '';
+    return /Информация\s+успешно\s+сохранена/i.test(bodyText);
+  }
+
+  function getSaveValidationError() {
+    var nodes = document.querySelectorAll('#contractAddForm .errorMessage, #animals-too-much-error');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (el.id === 'add_from_herriot_error') continue;
+      if (el.closest && (el.closest('.ui-dialog') || el.closest('#uan-search-dialog'))) continue;
+      var text = String(el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!text || text === '*') continue;
+      if (el.offsetParent === null) continue;
+      return text;
+    }
+    return '';
+  }
+
   function computeReturnDelay(attemptNumber) {
     var idx = Math.max(0, Number(attemptNumber || 1) - 1);
     return CFG.returnDelayMs + idx * CFG.returnDelayStepMs;
@@ -822,16 +1220,18 @@
 
   async function triggerSaveAndRedirect(mode) {
     var btn = findSaveButton();
-    if (!btn) throw new Error('Не найдена нижняя кнопка «Сохранить».');
+    if (!btn) throw new Error('Сохранение не выполнено: не найдена активная кнопка «Сохранить».');
 
     var startHref = state.sourceUrl || window.location.href;
     var place = readCurrentKeepingPlace() || state.selectedKeepingPlace;
     if (place) state.selectedKeepingPlace = place;
+    state.sourceUrl = startHref;
+    state.facilityName = detectFacilityName();
 
     saveReturnRecord({
       sourceUrl: startHref,
-      selectedKeepingPlace: place || null,
-      facilityName: detectFacilityName(),
+      selectedKeepingPlace: state.selectedKeepingPlace || null,
+      facilityName: state.facilityName,
       pendingAction: {
         mode: mode || 'checkpoint',
         returnUrl: startHref,
@@ -842,10 +1242,45 @@
 
     await humanClick(btn);
 
-    return waitUntil(function () {
-      return document.readyState === 'complete' &&
-        (window.location.href !== startHref || isOnOperatorUi());
-    }, CFG.saveTimeoutMs, 'Таймаут перехода после нажатия «Сохранить»');
+    var startedAt = Date.now();
+    var lastError = '';
+    var errorSince = 0;
+    var submitStarted = false;
+
+    while (Date.now() - startedAt < CFG.saveTimeoutMs) {
+      if (isVetDocumentSaveConfirmed()) {
+        return { inPlace: true };
+      }
+
+      var err = getSaveValidationError();
+      if (err) {
+        if (err !== lastError) {
+          lastError = err;
+          errorSince = Date.now();
+        } else if (Date.now() - errorSince >= 350) {
+          saveReturnRecord({ pendingAction: null });
+          throw new Error('Сохранение не выполнено: ' + err);
+        }
+      } else {
+        lastError = '';
+        errorSince = 0;
+      }
+
+      var btnBlocked = !!(btn.disabled || btn.getAttribute('aria-disabled') === 'true');
+      if (btnBlocked) submitStarted = true;
+
+      if (!err && !submitStarted && Date.now() - startedAt > 1500) {
+        saveReturnRecord({ pendingAction: null });
+        throw new Error('Сохранение не запустилось: кнопка «Сохранить» не заблокировалась, форма осталась открыта');
+      }
+
+      await new Promise(function (resolve) { setTimeout(resolve, 150); });
+    }
+
+    saveReturnRecord({ pendingAction: null });
+    var tailError = getSaveValidationError();
+    throw new Error('Сохранение не выполнено: таймаут ожидания перехода после нажатия «Сохранить»' +
+      (tailError ? ' (' + tailError + ')' : ''));
   }
 
   async function ensureDialogOpen() {
@@ -874,48 +1309,98 @@
     });
   }
 
+  function isAjaxBusy() {
+    if (typeof jQuery !== 'undefined' && jQuery && typeof jQuery.active === 'number' && jQuery.active > 0) return true;
+    if (window.ajaxVetcontrol && Number(window.ajaxVetcontrol.active) > 0) return true;
+    return false;
+  }
+
+  function hasResultsLoader() {
+    return !!(document.querySelector('#animalsFromHerriotAjaxList #ajax_loader') ||
+      document.querySelector('#animalsFromHerriotAjaxList #preloader'));
+  }
+
+  function isSearchResultsBusy() {
+    return isAjaxBusy() || hasResultsLoader();
+  }
+
   function waitAjaxIdle(timeoutMs) {
     return waitUntil(function () {
-      var isUpdating = (typeof IS_UPDATING !== 'undefined') ? IS_UPDATING : false;
-      var ajaxActive = window.ajaxVetcontrol && window.ajaxVetcontrol.active > 0;
-      return !ajaxActive && !isUpdating;
+      return !isAjaxBusy() && !hasResultsLoader();
     }, timeoutMs || CFG.searchTimeoutMs, 'Таймаут AJAX');
   }
 
-  async function waitTableSettled(beforeSig, timeoutMs) {
-    await waitUntil(function () {
-      return getResultsSignature() !== beforeSig;
-    }, timeoutMs || 6000, '').catch(function () {});
-
-    var stableSig = getResultsSignature();
-    var stableTicks = 0;
+  async function waitSearchSettled(beforeSig, timeoutMs) {
+    var limit = timeoutMs || CFG.searchTimeoutMs;
     var start = Date.now();
-    while (Date.now() - start < 2500) {
-      await humanSleep(180, 240);
-      var isUpdating = (typeof IS_UPDATING !== 'undefined') ? IS_UPDATING : false;
-      var ajaxActive = window.ajaxVetcontrol && window.ajaxVetcontrol.active > 0;
-      var curSig = getResultsSignature();
-      if (!isUpdating && !ajaxActive && curSig === stableSig) {
-        stableTicks++;
-        if (stableTicks >= 2) break;
-      } else {
-        stableSig = curSig;
+    var sawActivity = false;
+    var lastSig = getResultsSignature();
+    var stableTicks = 0;
+    var lastChangeAt = Date.now();
+    while (Date.now() - start < limit) {
+      var busy = isAjaxBusy() || hasResultsLoader();
+      if (busy) {
+        sawActivity = true;
         stableTicks = 0;
+        lastSig = getResultsSignature();
+        lastChangeAt = Date.now();
+      } else {
+        var sig = getResultsSignature();
+        if (sig !== lastSig) {
+          lastSig = sig;
+          stableTicks = 1;
+          lastChangeAt = Date.now();
+        } else {
+          stableTicks++;
+        }
+        if (sawActivity) {
+          if (stableTicks >= 2) {
+            return { ok: true, activity: true, changed: sig !== beforeSig, timeout: false };
+          }
+        } else if (stableTicks >= 2 && Date.now() - lastChangeAt >= 900) {
+          var changedSync = sig !== beforeSig;
+          return { ok: changedSync, activity: false, changed: changedSync, timeout: false };
+        }
+      }
+      await new Promise(function (resolve) { setTimeout(resolve, 100); });
+    }
+    return { ok: false, activity: sawActivity, changed: getResultsSignature() !== beforeSig, timeout: true };
+  }
+
+  function resetResultsPageToFirst() {
+    var inputs = document.querySelectorAll('#animalsFromHerriotAjaxList #pageNavBlock [name="pageList"], #pageNavBlock [name="pageList"]');
+    for (var i = 0; i < inputs.length; i++) {
+      try {
+        if (typeof $ !== 'undefined') $(inputs[i]).val('1');
+        else inputs[i].value = '1';
+      } catch (e) {
+        try { inputs[i].value = '1'; } catch (e2) {}
       }
     }
   }
 
   async function clearFilters() {
-    var ids = ['herriot-marking-number', 'herriot-number', 'herriot-name'];
+    var ids = ['herriot-marking-number', 'herriot-number', 'herriot-name', 'herriot-birthDate-from', 'herriot-birthDate-to'];
     for (var i = 0; i < ids.length; i++) {
       var el = document.getElementById(ids[i]);
       if (el && el.value) {
-        el.value = '';
-        if (typeof $ !== 'undefined') $(el).trigger('input').trigger('change');
+        if (typeof $ !== 'undefined') {
+          $(el).val('');
+          $(el).trigger('input').trigger('change');
+        } else {
+          el.value = '';
+          el.dispatchEvent(new Event('input', { bubbles: true }));
+          el.dispatchEvent(new Event('change', { bubbles: true }));
+        }
       }
     }
-    if (typeof $ !== 'undefined') $('#herriot-type-filter input[type=radio]').prop('checked', false);
-    await humanSleep(100, 300);
+    if (typeof $ !== 'undefined') {
+      $('.herriot-type, input[name="identificationType"]').prop('checked', false);
+    } else {
+      var radios = document.querySelectorAll('.herriot-type, input[name="identificationType"]');
+      for (var r = 0; r < radios.length; r++) radios[r].checked = false;
+    }
+    await humanSleep(60, 140);
   }
 
   function compactRowText(tr) {
@@ -948,32 +1433,60 @@
   }
 
   async function searchByMarkingNumber(number) {
+    await waitAjaxIdle(6000).catch(function () {});
     await clearFilters();
     var input = document.getElementById('herriot-marking-number');
     if (!input) throw new Error('Не найдено поле «Номера средств маркирования».');
-    await humanType(input, number);
-    var beforeSignature = getResultsSignature();
+    await fastType(input, number);
+    resetResultsPageToFirst();
+    if (isSearchResultsBusy()) {
+      await waitSearchSettled(getResultsSignature(), 10000);
+    }
 
-    var searchBtn = document.getElementById('herriot-search-button') || document.getElementById('searchInHorriot') || document.getElementById('doSearch');
-    if (!searchBtn) {
-      var dialog = document.getElementById('uan-search-dialog');
-      if (dialog) {
-        var buttons = dialog.querySelectorAll('button');
-        for (var i = 0; i < buttons.length; i++) {
-          var t = buttons[i].textContent.trim().toLowerCase();
-          if (t === 'поиск' || t === 'найти') {
-            searchBtn = buttons[i];
-            break;
+    var beforeSignature = getResultsSignature();
+    var triggered = false;
+    if (typeof window.searchInHerriot === 'function') {
+      try {
+        window.searchInHerriot();
+        triggered = true;
+      } catch (e) {
+        console.warn('searchInHerriot() завершился ошибкой:', e);
+      }
+    }
+    if (!triggered) {
+      var searchBtn = document.querySelector('#herriot-marking-number-filter button[onclick*="searchInHerriot"]') ||
+        document.getElementById('herriot-search-button') ||
+        document.getElementById('searchInHorriot') ||
+        document.getElementById('doSearch');
+      if (!searchBtn) {
+        var dialog = document.getElementById('uan-search-dialog');
+        if (dialog) {
+          var buttons = dialog.querySelectorAll('button');
+          for (var i = 0; i < buttons.length; i++) {
+            var t = String(buttons[i].textContent || '').trim().toLowerCase();
+            if (t === 'поиск' || t === 'найти' || t === 'искать') {
+              searchBtn = buttons[i];
+              break;
+            }
           }
         }
       }
+      if (!searchBtn) searchBtn = document.querySelector('.search-btn') ||
+        document.querySelector('.herriot-search-btn') ||
+        document.querySelector('button[type="submit"]');
+      if (!searchBtn) throw new Error('Не найдена кнопка поиска в диалоге Хорриот.');
+      await humanClick(searchBtn);
     }
-    if (!searchBtn) searchBtn = document.querySelector('.search-btn') || document.querySelector('.herriot-search-btn') || document.querySelector('button[type="submit"]');
-    if (!searchBtn) throw new Error('Не найдена кнопка поиска в диалоге Хорриот.');
-    await humanClick(searchBtn);
-    await waitAjaxIdle(CFG.searchTimeoutMs);
-    await waitTableSettled(beforeSignature, 5000);
-    await humanSleep(300, 700);
+
+    var settled = await waitSearchSettled(beforeSignature, CFG.searchTimeoutMs);
+    if (!settled || !settled.ok) {
+      var err = new Error(settled && settled.timeout
+        ? 'Таймаут ожидания результатов поиска Хорриот'
+        : 'Поиск Хорриот не запустился или не обновил выдачу');
+      err.code = 'SEARCH_TIMEOUT';
+      throw err;
+    }
+    await humanSleep(100, 200);
   }
 
   function getResultRows() {
@@ -1019,7 +1532,7 @@
 
   function rowHasMarking(tr, targetNumber) {
     var wantNum = norm(targetNumber);
-    if (!wantNum) return true;
+    if (!wantNum) return false;
     var marks = rowMarkingsList(tr);
     for (var i = 0; i < marks.length; i++) {
       if (norm(marks[i]) === wantNum) return true;
@@ -1033,46 +1546,30 @@
     return (tds[2].textContent || '').replace(/\s+/g, ' ').trim();
   }
 
-  function pickRow(rows, expectedName, expectedNumber) {
-    if (!rows.length) return { kind: 'not_found' };
-    var exactNumRows = expectedNumber ? rows.filter(function (tr) { return rowHasMarking(tr, expectedNumber); }) : [];
-    var pool = exactNumRows.length ? exactNumRows : rows;
-    var want = norm(expectedName);
+  function inspectResultRows(rows, expectedName, expectedNumber) {
+    var wantNum = norm(expectedNumber);
+    var wantNick = norm(expectedName);
+    if (!wantNum) return { exactFound: false, matches: [], names: [] };
 
-    var matched = pool.filter(function (tr) {
-      var nick = norm(rowNickname(tr));
-      return want && nick && nick === want;
-    });
-    if (matched.length) {
-      return {
-        kind: 'ok',
-        row: matched[0],
-        foundName: rowNickname(matched[0]),
-        multi: matched.length > 1,
-        warn: !exactNumRows.length && expectedNumber ? 'точное совпадение бирки не найдено — проверено по выдаче' : ''
-      };
+    var exactRows = [];
+    for (var i = 0; i < rows.length; i++) {
+      if (rowHasMarking(rows[i], expectedNumber)) exactRows.push(rows[i]);
     }
+    if (!exactRows.length) return { exactFound: false, matches: [], names: [] };
 
-    if (!want) {
-      return {
-        kind: 'ok',
-        row: pool[0],
-        foundName: rowNickname(pool[0]),
-        multi: pool.length > 1,
-        warn: 'Кличка в Excel пустая — выбрана первая строка'
-      };
+    var matches = [];
+    var names = [];
+    for (var j = 0; j < exactRows.length; j++) {
+      var tr = exactRows[j];
+      var rawNick = rowNickname(tr);
+      var nickNorm = norm(rawNick);
+      var display = rawNick || '(пусто)';
+      if (names.indexOf(display) === -1) names.push(display);
+      if (wantNick && nickNorm && nickNorm === wantNick) {
+        matches.push({ row: tr, foundName: rawNick });
+      }
     }
-
-    var foundNames = pool
-      .map(rowNickname)
-      .filter(Boolean)
-      .filter(function (v, i, a) { return a.indexOf(v) === i; });
-
-    return {
-      kind: 'nickname_mismatch',
-      foundNames: foundNames,
-      sampleMarkings: pool.slice(0, 3).map(rowMarkingsText)
-    };
+    return { exactFound: true, matches: matches, names: names, exactCount: exactRows.length };
   }
 
   function getCurrentPageNumber() {
@@ -1113,10 +1610,11 @@
     var beforePage = getCurrentPageNumber();
     var beforeSig = getResultsSignature();
     var btn = getNextPageButton();
+    if (!btn) return false;
     await humanClick(btn);
-    await waitAjaxIdle(CFG.searchTimeoutMs);
-    await waitTableSettled(beforeSig, 6000);
-    await humanSleep(CFG.pagePauseMs, CFG.pagePauseMs * 1.5);
+    var settled = await waitSearchSettled(beforeSig, CFG.searchTimeoutMs);
+    if (!settled || !settled.ok) return false;
+    await humanSleep(CFG.pagePauseMs, CFG.pagePauseMs + 100);
     var afterPage = getCurrentPageNumber();
     var afterSig = getResultsSignature();
     if (afterPage === beforePage && afterSig === beforeSig) return false;
@@ -1128,7 +1626,12 @@
   }
 
   async function findAcrossAllPages(expectedName, expectedNumber, onPage) {
-    var allFoundNames = [], sampleMarkings = [], totalRows = 0, pagesChecked = 0;
+    var allExactNames = [];
+    var sampleMarkings = [];
+    var totalRows = 0;
+    var pagesChecked = 0;
+    var emptyMsgText = '';
+
     for (var p = 0; p < CFG.maxPages; p++) {
       if (state.stopRequested) return { kind: 'stopped', pagesChecked: pagesChecked };
       pagesChecked++;
@@ -1136,24 +1639,64 @@
       if (typeof onPage === 'function') onPage(pageNo, pagesChecked);
       var rows = getResultRows();
       totalRows += rows.length;
-      var emptyMsg = document.querySelector('#animalsFromHerriotAjaxList .errorMessage');
-      if (emptyMsg && !rows.length && pagesChecked === 1) return { kind: 'not_found', details: emptyMsg.textContent.trim() || 'Нет данных', pagesChecked: pagesChecked };
-      var pick = pickRow(rows, expectedName, expectedNumber);
-      if (pick.kind === 'ok') {
-        pick.pagesChecked = pagesChecked;
-        pick.pageNo = pageNo;
-        if (pagesChecked > 1) pick.warn = (pick.warn ? pick.warn + '; ' : '') + 'найдено на странице ' + pageNo;
-        return pick;
+
+      if (!rows.length) {
+        var emptyMsg = document.querySelector('#animalsFromHerriotAjaxList .errorMessage');
+        if (emptyMsg) emptyMsgText = String(emptyMsg.textContent || '').replace(/\s+/g, ' ').trim() || 'Нет данных';
       }
-      if (pick.kind === 'nickname_mismatch') {
-        uniqPush(allFoundNames, pick.foundNames);
-        if (sampleMarkings.length < 5) uniqPush(sampleMarkings, pick.sampleMarkings);
+
+      var inspected = inspectResultRows(rows, expectedName, expectedNumber);
+      if (inspected.matches.length) {
+        var match = inspected.matches[0];
+        var warnings = [];
+        if (pagesChecked > 1) warnings.push('найдено на странице ' + pageNo);
+        if (inspected.matches.length > 1) warnings.push('строк с этой кличкой и номером: ' + inspected.matches.length + ' — взята первая');
+        return {
+          kind: 'ok',
+          row: match.row,
+          foundName: match.foundName,
+          multi: inspected.matches.length > 1,
+          warn: warnings.join('; '),
+          pagesChecked: pagesChecked,
+          pageNo: pageNo
+        };
       }
+
+      if (inspected.exactFound) {
+        uniqPush(allExactNames, inspected.names);
+      } else {
+        for (var r = 0; r < rows.length && sampleMarkings.length < 5; r++) {
+          var mk = rowMarkingsText(rows[r]);
+          if (mk && sampleMarkings.indexOf(mk) === -1) sampleMarkings.push(mk);
+        }
+      }
+
       var moved = await goToNextResultsPage();
       if (!moved) break;
     }
-    if (!totalRows) return { kind: 'not_found', details: 'Поиск ничего не вернул', pagesChecked: pagesChecked };
-    return { kind: 'nickname_mismatch', foundNames: allFoundNames, sampleMarkings: sampleMarkings.slice(0, 5), pagesChecked: pagesChecked };
+
+    if (allExactNames.length) {
+      return {
+        kind: 'nickname_mismatch',
+        foundNames: allExactNames,
+        pagesChecked: pagesChecked,
+        expectedName: expectedName
+      };
+    }
+
+    var notFoundDetails;
+    if (!totalRows) {
+      notFoundDetails = emptyMsgText ? ('Поиск ничего не вернул: ' + emptyMsgText) : 'Поиск ничего не вернул';
+    } else if (sampleMarkings.length) {
+      notFoundDetails = 'Точное совпадение номера «' + expectedNumber + '» не найдено; в выдаче маркировки: ' + sampleMarkings.join(' | ');
+    } else {
+      notFoundDetails = 'Точное совпадение номера «' + expectedNumber + '» не найдено';
+    }
+    return {
+      kind: 'not_found',
+      details: notFoundDetails,
+      pagesChecked: pagesChecked
+    };
   }
 
   function isAlreadyInInventory(guid, number) {
@@ -1168,20 +1711,116 @@
     return false;
   }
 
-  async function clickAddAndWait() {
+  function isHerriotSearchDialogOpen() {
+    var dialog = document.getElementById('uan-search-dialog');
+    if (!dialog) return false;
+    if (typeof $ !== 'undefined' && $(dialog).hasClass('ui-dialog-content')) {
+      try { return !!$(dialog).dialog('isOpen'); } catch (e) {}
+    }
+    return dialog.offsetParent !== null;
+  }
+
+  function getHerriotAddError() {
+    var el = document.getElementById('add_from_herriot_error');
+    if (!el) return '';
+    return String(el.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function isHerriotAddBusy(btn) {
+    if (isAjaxBusy()) return true;
+    if (btn && btn.disabled) return true;
+    var loader = document.getElementById('herriot-search-loader');
+    if (loader) {
+      var inlineVis = loader.style && loader.style.visibility;
+      if (inlineVis === 'visible') return true;
+      if (window.getComputedStyle) {
+        try {
+          if (window.getComputedStyle(loader).visibility === 'visible') return true;
+        } catch (e) {}
+      }
+    }
+    return false;
+  }
+
+  function prepareSingleHerriotSelection(checkbox) {
+    var checkboxes = document.querySelectorAll('#animalsFromHerriotAjaxList .herriot-checkbox');
+    for (var i = 0; i < checkboxes.length; i++) {
+      var cb = checkboxes[i];
+      if (cb !== checkbox && cb.checked) {
+        cb.checked = false;
+        if (typeof $ !== 'undefined') $(cb).trigger('change');
+      }
+    }
+    if (typeof HERRIOT_RECORDS !== 'undefined' && HERRIOT_RECORDS) {
+      for (var k in HERRIOT_RECORDS) {
+        if (Object.prototype.hasOwnProperty.call(HERRIOT_RECORDS, k)) delete HERRIOT_RECORDS[k];
+      }
+    }
+    if (checkbox.checked) {
+      checkbox.checked = false;
+      if (typeof $ !== 'undefined') $(checkbox).trigger('change');
+    }
+  }
+
+  async function addSelectedAndVerify(guid, number) {
     var btn = document.getElementById('herriot-search-btn');
     if (!btn) throw new Error('Не найдена кнопка «Добавить».');
-    if (btn.disabled) throw new Error('Кнопка «Добавить» неактивна.');
-    var beforeCount = document.querySelectorAll('#tbodyAnimalList tr.animal-list-row').length;
+    var enableWaitStart = Date.now();
+    while (!isButtonEnabled(btn) && Date.now() - enableWaitStart < 1500) {
+      await humanSleep(80, 140);
+    }
+    if (!isButtonEnabled(btn)) throw new Error('Кнопка «Добавить» неактивна после выбора строки.');
+
+    var beforeRows = document.querySelectorAll('#tbodyAnimalList tr.animal-list-row').length;
     await humanClick(btn);
-    return waitUntil(function () {
-      if (typeof IS_UPDATING !== 'undefined' && IS_UPDATING) return false;
-      var dialog = document.getElementById('uan-search-dialog');
-      var closed = dialog && typeof $ !== 'undefined' && $(dialog).hasClass('ui-dialog-content') && !$(dialog).dialog('isOpen');
-      var msg = document.getElementById('herriot-add-message');
-      var afterCount = document.querySelectorAll('#tbodyAnimalList tr.animal-list-row').length;
-      return closed || !!msg || afterCount > beforeCount;
-    }, CFG.addTimeoutMs, 'Таймаут добавления животного').then(function () { return humanSleep(400, 800); });
+
+    var startedAt = Date.now();
+    var sawBusy = isHerriotAddBusy(btn);
+    var lastBusyAt = sawBusy ? Date.now() : 0;
+
+    while (Date.now() - startedAt < CFG.addTimeoutMs) {
+      if (state.stopRequested) return { kind: 'stopped' };
+
+      var addErr = getHerriotAddError();
+      var msgEl = document.getElementById('herriot-add-message');
+      var msgText = msgEl ? String(msgEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
+      var afterRows = document.querySelectorAll('#tbodyAnimalList tr.animal-list-row').length;
+      var dialogOpen = isHerriotSearchDialogOpen();
+      var inInventory = isAlreadyInInventory(guid, number);
+
+      if (addErr) return { kind: 'error', details: addErr };
+      if (inInventory || afterRows > beforeRows) {
+        await humanSleep(120, 220);
+        return { kind: 'added', rowsBefore: beforeRows, rowsAfter: afterRows };
+      }
+      if (msgEl && /Добавлено\s+(записей|животных):\s*[1-9]\d*/i.test(msgText)) {
+        await humanSleep(160, 260);
+        if (isAlreadyInInventory(guid, number)) return { kind: 'added', rowsBefore: beforeRows, rowsAfter: afterRows };
+      }
+      if (msgEl && !dialogOpen) {
+        return { kind: 'not_added', details: msgText || 'Диалог закрыт, но животное не добавилось в опись' };
+      }
+
+      var busyNow = isHerriotAddBusy(btn);
+      if (busyNow) {
+        sawBusy = true;
+        lastBusyAt = Date.now();
+      } else if (sawBusy && Date.now() - lastBusyAt >= 500) {
+        await humanSleep(180, 280);
+        addErr = getHerriotAddError();
+        if (addErr) return { kind: 'error', details: addErr };
+        if (isAlreadyInInventory(guid, number) ||
+            document.querySelectorAll('#tbodyAnimalList tr.animal-list-row').length > beforeRows) {
+          return { kind: 'added', rowsBefore: beforeRows, rowsAfter: afterRows };
+        }
+        return { kind: 'not_added', details: 'Запрос добавления завершился, но животное не появилось в описи' };
+      } else if (!sawBusy && Date.now() - startedAt >= 1500) {
+        return { kind: 'not_added', details: 'Кнопка «Добавить» не запустила запрос добавления' };
+      }
+
+      await humanSleep(100, 160);
+    }
+    return { kind: 'timeout', details: 'Таймаут добавления животного' };
   }
 
   async function searchWithNotFoundRetries(item) {
@@ -1191,11 +1830,19 @@
 
     while (true) {
       attemptsMade++;
-      await searchByMarkingNumber(item.number);
-      pick = await findAcrossAllPages(item.name, item.number, function (pageNo, pagesChecked) {
-        var retryTag = attemptsMade > 1 ? ', повтор ' + (attemptsMade - 1) + '/' + maxRetries : '';
-        setStatus('Ищу: ' + item.number + ' / ' + (item.name || '—') + ' (стр. ' + pageNo + ', просмотрено: ' + pagesChecked + retryTag + ')');
-      });
+      try {
+        await searchByMarkingNumber(item.number);
+        pick = await findAcrossAllPages(item.name, item.number, function (pageNo, pagesChecked) {
+          var retryTag = attemptsMade > 1 ? ', повтор ' + (attemptsMade - 1) + '/' + maxRetries : '';
+          setStatus('Ищу: ' + item.number + ' / ' + (item.name || '—') + ' (стр. ' + pageNo + ', просмотрено: ' + pagesChecked + retryTag + ')');
+        });
+      } catch (e) {
+        if (e && e.code === 'SEARCH_TIMEOUT') {
+          pick = { kind: 'not_found', details: e.message || 'Таймаут ожидания результатов поиска' };
+        } else {
+          throw e;
+        }
+      }
 
       if (pick.kind !== 'not_found' || state.stopRequested || attemptsMade > maxRetries) {
         if (pick) pick.searchAttempts = attemptsMade;
@@ -1209,7 +1856,7 @@
   }
 
   async function processOne(item) {
-    if (item && item._precheckedInInventory) {
+    if (item && (item._precheckedInInventory || item._duplicateSkippedAtLoad)) {
       return;
     }
     if (isAlreadyInInventory('', item.number)) {
@@ -1218,20 +1865,29 @@
       return;
     }
     await ensureDialogOpen();
-    var placeCheck = checkKeepingPlaceState();
-    if (!placeCheck.ok) throw new Error(placeCheck.reason || 'ХОЗЯЙСТВО НЕ ВЫБРАНО');
+    await ensureKeepingPlaceSelected();
 
     var pick = await searchWithNotFoundRetries(item);
-    if (pick.kind === 'stopped') { state.skip++; logStatus(item, 'Остановлено', 'Остановка во время просмотра страниц'); return; }
+    if (pick.kind === 'stopped') {
+      state.skip++;
+      logStatus(item, 'Остановлено', 'Остановка во время просмотра страниц');
+      return;
+    }
     if (pick.kind === 'not_found') {
       state.fail++;
       var attemptsInfo = pick.searchAttempts > 1 ? '; попыток поиска: ' + pick.searchAttempts : '';
-      logStatus(item, 'Не найдено', (pick.details || 'Поиск ничего не вернул') + (pick.pagesChecked ? '; страниц просмотрено: ' + pick.pagesChecked : '') + attemptsInfo);
+      logStatus(item, 'Не найдено', (pick.details || 'Поиск ничего не вернул') +
+        (pick.pagesChecked ? '; страниц просмотрено: ' + pick.pagesChecked : '') + attemptsInfo);
       return;
     }
     if (pick.kind === 'nickname_mismatch') {
       state.fail++;
-      logStatus(item, 'Кличка не совпала', 'Найдены клички: ' + (pick.foundNames.length ? pick.foundNames.join(', ') : '(пусто)') + (pick.sampleMarkings && pick.sampleMarkings.length ? '; маркировки: ' + pick.sampleMarkings.join(' | ') : '') + (pick.pagesChecked ? '; страниц просмотрено: ' + pick.pagesChecked : ''));
+      var rawExpected = String(item.name || '').replace(/\s+/g, ' ').trim();
+      var expectedLabel = rawExpected ? '«' + rawExpected + '»' : '(в Excel кличка пустая)';
+      var foundLabel = pick.foundNames && pick.foundNames.length ? pick.foundNames.join(', ') : '(кличка не указана)';
+      logStatus(item, 'Кличка не совпала', 'Ожидалась кличка ' + expectedLabel +
+        '; в Хорриот у строк с этим номером: ' + foundLabel +
+        (pick.pagesChecked ? '; страниц просмотрено: ' + pick.pagesChecked : ''));
       return;
     }
     var tr = pick.row;
@@ -1243,14 +1899,49 @@
     if (pick.multi) detailsExtra.push('найдено несколько строк с совпадающей кличкой — взята первая');
     if (pick.warn) detailsExtra.push(pick.warn);
     if (pick.foundName) detailsExtra.push('кличка в Хорриот: ' + pick.foundName);
-    if (isAlreadyInInventory(guid, item.number)) { state.skip++; logStatus(item, 'Уже в описи', detailsExtra.concat(['guid: ' + guid]).join('; ')); return; }
-    if (checkbox.checked) { state.skip++; logStatus(item, 'Галочка уже стоит', detailsExtra.concat(['guid: ' + guid, 'галочку не снимали']).join('; ')); return; }
+    if (isAlreadyInInventory(guid, item.number)) {
+      state.skip++;
+      logStatus(item, 'Уже в описи', detailsExtra.concat(['guid: ' + guid]).join('; '));
+      return;
+    }
+
+    prepareSingleHerriotSelection(checkbox);
     await humanClick(checkbox);
-    checkbox.checked = true;
-    if (typeof $ !== 'undefined') $(checkbox).trigger('change');
-    await clickAddAndWait();
-    state.ok++;
-    logStatus(item, 'Добавлено', detailsExtra.join('; '));
+    if (!checkbox.checked) {
+      checkbox.checked = true;
+      if (typeof $ !== 'undefined') $(checkbox).trigger('change');
+    } else if (typeof HERRIOT_RECORDS !== 'undefined' && HERRIOT_RECORDS && HERRIOT_RECORDS[guid] !== true) {
+      if (typeof $ !== 'undefined') $(checkbox).trigger('change');
+    }
+    await humanSleep(80, 160);
+
+    var addOutcome = await addSelectedAndVerify(guid, item.number);
+    if (addOutcome.kind === 'added') {
+      state.ok++;
+      logStatus(item, 'Добавлено', detailsExtra.concat(['guid: ' + guid]).join('; '));
+      return;
+    }
+    if (addOutcome.kind === 'stopped') {
+      state.skip++;
+      logStatus(item, 'Остановлено', 'Остановка во время добавления');
+      return;
+    }
+
+    try {
+      if (checkbox.checked) {
+        checkbox.checked = false;
+        if (typeof $ !== 'undefined') $(checkbox).trigger('change');
+      }
+      if (typeof HERRIOT_RECORDS !== 'undefined' && HERRIOT_RECORDS) delete HERRIOT_RECORDS[guid];
+    } catch (cleanupErr) {}
+
+    state.fail++;
+    if (addOutcome.kind === 'not_added') {
+      logStatus(item, 'Не добавлено', (addOutcome.details || 'Животное не появилось в описи') +
+        (detailsExtra.length ? '; ' + detailsExtra.join('; ') : '') + '; guid: ' + guid);
+    } else {
+      logStatus(item, 'Ошибка', (addOutcome.details || 'Ошибка добавления') + '; guid: ' + guid);
+    }
   }
 
   function readControlsToConfig() {
@@ -1264,6 +1955,11 @@
     if (saveEveryInput) saveEveryInput.value = CFG.autoSaveEvery;
     writeSavedPauseMs(CFG.pauseMs);
     writeSavedAutoSaveEvery(CFG.autoSaveEvery);
+  }
+
+  function isKeepingPlaceError(message) {
+    var msg = String(message || '');
+    return msg.indexOf('ХОЗЯЙСТВО') !== -1 || msg.indexOf('ВЫБРАНО ДРУГОЕ ХОЗЯЙСТВО') !== -1;
   }
 
   async function run(options) {
@@ -1299,27 +1995,20 @@
 
     try {
       await ensureDialogOpen();
-
-      if (!isKeepingPlaceSelected() && state.selectedKeepingPlace) {
-        setStatus('Выбираю хозяйство: ' + (state.selectedKeepingPlace.text || state.selectedKeepingPlace.value) + '…');
-        await tryRestoreKeepingPlace(state.selectedKeepingPlace);
-      }
-
-      var placeCheck = checkKeepingPlaceState();
-      if (!placeCheck.ok) {
-        updateLiveLog('', placeCheck.reason || 'ХОЗЯЙСТВО НЕ ВЫБРАНО');
-        setStatus((placeCheck.reason || 'ХОЗЯЙСТВО НЕ ВЫБРАНО') + '. Проверьте выбор хозяйства и нажмите Старт.');
-        saveSessionToStorage({ pendingAction: null });
-        return;
-      }
-
-      state.selectedKeepingPlace = readCurrentKeepingPlace();
+      var activePlace = await ensureKeepingPlaceSelected();
+      state.selectedKeepingPlace = activePlace || readCurrentKeepingPlace() || state.selectedKeepingPlace;
       state.facilityName = detectFacilityName();
-      saveSessionToStorage({ pendingAction: null });
+
+      saveReturnRecord({
+        pendingAction: null,
+        sourceUrl: state.sourceUrl,
+        selectedKeepingPlace: state.selectedKeepingPlace,
+        facilityName: state.facilityName
+      });
 
       for (var i = state.index; i < state.animals.length; i++) {
         if (state.stopRequested) {
-          saveSessionToStorage({ pendingAction: null });
+          saveReturnRecord({ pendingAction: null });
           setStatus('Остановлено пользователем.');
           break;
         }
@@ -1327,10 +2016,9 @@
         setProgress();
         var item = state.animals[i];
 
-        if (item._precheckedInInventory) {
+        if (item._precheckedInInventory || item._duplicateSkippedAtLoad) {
           state.index = i + 1;
           setProgress();
-          saveSessionToStorage({ pendingAction: null });
           continue;
         }
 
@@ -1339,10 +2027,10 @@
           await processOne(item);
         } catch (e) {
           var errMsg = (e && e.message) || String(e);
-          if (errMsg.indexOf('ХОЗЯЙСТВО') !== -1 || errMsg.indexOf('ВЫБРАНО ДРУГОЕ ХОЗЯЙСТВО') !== -1) {
+          if (isKeepingPlaceError(errMsg)) {
             updateLiveLog('', errMsg);
             setStatus(errMsg + '. Проверьте хозяйство и нажмите Старт.');
-            saveSessionToStorage({ pendingAction: null });
+            saveReturnRecord({ pendingAction: null });
             return;
           }
           state.fail++;
@@ -1352,12 +2040,16 @@
         state.index = i + 1;
         processedSinceSave++;
         setProgress();
-        saveSessionToStorage({ pendingAction: null });
+        saveReturnRecord({ pendingAction: null });
 
         if (!state.stopRequested && CFG.autoSaveEvery > 0 && processedSinceSave >= CFG.autoSaveEvery && i < state.animals.length - 1) {
           processedSinceSave = 0;
+          state.facilityName = detectFacilityName();
           setStatus('Автосохранение (' + state.index + ' / ' + state.animals.length + ')…');
-          await triggerSaveAndRedirect('checkpoint');
+          var checkpointResult = await triggerSaveAndRedirect('checkpoint');
+          if (checkpointResult && checkpointResult.inPlace) {
+            setTimeout(function () { restoreAndHandlePendingSession(); }, 80);
+          }
           return;
         }
 
@@ -1369,24 +2061,55 @@
       }
 
       if (state.stopRequested) {
+        saveReturnRecord({ pendingAction: null });
+        setStatus('Остановлено. Скачиваю лог…');
         downloadLog();
         setStatus('Остановлено. Лог скачан. ОК: ' + state.ok + ', пропуск: ' + state.skip + ', ошибки: ' + state.fail);
         return;
       }
 
       if (findSaveButton()) {
+        state.facilityName = detectFacilityName();
         setStatus('Завершаю: нажимаю «Сохранить»…');
-        await triggerSaveAndRedirect('final');
+        var finalResult = await triggerSaveAndRedirect('final');
+        if (finalResult && finalResult.inPlace) {
+          setTimeout(function () { restoreAndHandlePendingSession(); }, 80);
+        }
         return;
       }
 
-      clearSessionFromStorage();
-      setStatus('Готово. Скачиваю лог…');
+      var remainingValidation = getSaveValidationError();
+      if (document.getElementById('contractAddForm') || remainingValidation) {
+        throw new Error('Сохранение не выполнено: не найдена активная кнопка «Сохранить»' +
+          (remainingValidation ? ' (' + remainingValidation + ')' : ''));
+      }
+
+      if (!isVetDocumentSaveConfirmed()) {
+        var noConfirmDetails = 'Нет активной кнопки «Сохранить» и нет подтверждения успешного сохранения на странице';
+        saveReturnRecord({ pendingAction: null });
+        appendLogEntry('—', '—', 'Сохранение не подтверждено', noConfirmDetails);
+        updateLiveLog('', 'Сохранение не подтверждено', noConfirmDetails);
+        setStatus('Сохранение не подтверждено: ' + noConfirmDetails + '. Проверьте форму и нажмите Старт.');
+        return;
+      }
+
+      clearReturnRecord();
+      setStatus('Готово (после сохранения). Скачиваю лог…');
       downloadLog();
-      setStatus('Готово. Лог скачан. ОК: ' + state.ok + ', пропуск: ' + state.skip + ', ошибки: ' + state.fail);
+      setStatus('Готово (после сохранения). Лог скачан. ОК: ' + state.ok + ', пропуск: ' + state.skip + ', ошибки: ' + state.fail);
     } catch (e) {
-      saveSessionToStorage({ pendingAction: null });
-      setStatus('Ошибка: ' + ((e && e.message) || String(e)));
+      var runErrMsg = (e && e.message) || String(e);
+      saveReturnRecord({ pendingAction: null });
+      if (isKeepingPlaceError(runErrMsg)) {
+        updateLiveLog('', runErrMsg);
+        setStatus(runErrMsg + '. Проверьте хозяйство и нажмите Старт.');
+      } else if (runErrMsg.indexOf('Сохранение') === 0) {
+        appendLogEntry('—', '—', 'Сохранение не выполнено', runErrMsg);
+        updateLiveLog('', 'Сохранение не выполнено', runErrMsg);
+        setStatus('Ошибка: ' + runErrMsg);
+      } else {
+        setStatus('Ошибка: ' + runErrMsg);
+      }
       console.error(e);
     } finally {
       state.running = false;
@@ -1397,8 +2120,292 @@
   function updateButtons() {
     var start = document.getElementById('haa-start');
     var stop = document.getElementById('haa-stop');
+    var mass = document.getElementById('haa-mass');
     if (start) start.disabled = state.running || !state.animals.length;
     if (stop) stop.disabled = !state.running;
+    if (mass) mass.disabled = state.running || !hasExcelSnapshot();
+  }
+
+  var panelDrag = null;
+
+  function clampPanelPosition(x, y, w, h) {
+    var minVisibleX = 60;
+    var minVisibleY = 30;
+    var maxX = Math.max(0, window.innerWidth - minVisibleX);
+    var minX = Math.min(0, minVisibleX - w);
+    var maxY = Math.max(0, window.innerHeight - minVisibleY);
+    var minY = 0;
+    if (maxX < minX) maxX = minX;
+    if (maxY < minY) maxY = minY;
+    return {
+      x: Math.min(Math.max(x, minX), maxX),
+      y: Math.min(Math.max(y, minY), maxY)
+    };
+  }
+
+  function setPanelXY(panel, x, y, save) {
+    var r = panel.getBoundingClientRect();
+    var pos = clampPanelPosition(x, y, r.width || 260, r.height || 120);
+    panel.style.left = Math.round(pos.x) + 'px';
+    panel.style.top = Math.round(pos.y) + 'px';
+    panel.style.right = 'auto';
+    if (save) {
+      try {
+        localStorage.setItem(CFG.panelPosKey, JSON.stringify({ x: Math.round(pos.x), y: Math.round(pos.y) }));
+      } catch (e) {}
+    }
+  }
+
+  function restorePanelPosition(panel) {
+    var saved = null;
+    try {
+      saved = JSON.parse(localStorage.getItem(CFG.panelPosKey) || 'null');
+    } catch (e) {}
+    if (!saved || typeof saved.x !== 'number' || typeof saved.y !== 'number') return;
+    setPanelXY(panel, saved.x, saved.y, false);
+  }
+
+  function bindPanelDrag(panel) {
+    var header = document.getElementById('haa-header');
+    if (!header) return;
+    header.addEventListener('mousedown', function (e) {
+      if (e.button !== 0) return;
+      if (e.target && e.target.closest && e.target.closest('button,a')) return;
+      var r = panel.getBoundingClientRect();
+      panelDrag = { panel: panel, dx: e.clientX - r.left, dy: e.clientY - r.top };
+      panel.style.left = r.left + 'px';
+      panel.style.top = r.top + 'px';
+      panel.style.right = 'auto';
+      document.body.style.userSelect = 'none';
+      e.preventDefault();
+    });
+    header.addEventListener('dblclick', function (e) {
+      if (e.target && e.target.closest && e.target.closest('button,a')) return;
+      try {
+        localStorage.removeItem(CFG.panelPosKey);
+      } catch (err) {}
+      panel.style.left = '';
+      panel.style.top = '80px';
+      panel.style.right = '16px';
+    });
+  }
+
+  document.addEventListener('mousemove', function (e) {
+    if (!panelDrag) return;
+    var p = panelDrag.panel;
+    if (!p || !document.body.contains(p)) {
+      panelDrag = null;
+      document.body.style.userSelect = '';
+      return;
+    }
+    var r = p.getBoundingClientRect();
+    var pos = clampPanelPosition(e.clientX - panelDrag.dx, e.clientY - panelDrag.dy, r.width || 260, r.height || 120);
+    p.style.left = Math.round(pos.x) + 'px';
+    p.style.top = Math.round(pos.y) + 'px';
+  });
+
+  document.addEventListener('mouseup', function () {
+    if (!panelDrag) return;
+    var p = panelDrag.panel;
+    panelDrag = null;
+    document.body.style.userSelect = '';
+    if (p && document.body.contains(p)) {
+      var r = p.getBoundingClientRect();
+      setPanelXY(p, r.left, r.top, true);
+    }
+  });
+
+  window.addEventListener('resize', function () {
+    var p = document.getElementById('horriot-auto-add-panel');
+    if (!p || !p.style.left) return;
+    var r = p.getBoundingClientRect();
+    setPanelXY(p, r.left, r.top, false);
+  });
+
+  function waitForAnimalRows(timeoutMs) {
+    return new Promise(function (resolve) {
+      var started = Date.now();
+      function check() {
+        if (document.querySelectorAll('#tbodyAnimalList tr.animal-list-row').length) {
+          resolve(true);
+          return;
+        }
+        if (Date.now() - started >= timeoutMs) {
+          resolve(false);
+          return;
+        }
+        setTimeout(check, 100);
+      }
+      check();
+    });
+  }
+
+  function collectRowNumberMap() {
+    var rows = document.querySelectorAll('#tbodyAnimalList tr.animal-list-row');
+    var map = {};
+    for (var i = 0; i < rows.length; i++) {
+      var nums = extractRowInventoryNumbers(rows[i]);
+      for (var j = 0; j < nums.length; j++) {
+        if (!map[nums[j]]) map[nums[j]] = rows[i];
+      }
+    }
+    return map;
+  }
+
+  function fireWeightEvents(input) {
+    var events = ['input', 'change', 'keyup'];
+    for (var i = 0; i < events.length; i++) {
+      var ev;
+      try {
+        ev = new Event(events[i], { bubbles: true });
+      } catch (e) {
+        ev = document.createEvent('Event');
+        ev.initEvent(events[i], true, true);
+      }
+      input.dispatchEvent(ev);
+    }
+  }
+
+  function fillWeightsFromSnapshot(snapshot) {
+    var anim = snapshot && snapshot.animals ? snapshot.animals : [];
+    if (!anim.length) {
+      setStatus('Масса: в данных Excel нет животных.');
+      return;
+    }
+    var withWeight = 0;
+    for (var c = 0; c < anim.length; c++) {
+      if (anim[c].weightKg) withWeight++;
+    }
+    if (!withWeight) {
+      setStatus('Масса: в Excel не найдена колонка с весом (ожидается «Живая масса» / «Вес»).');
+      return;
+    }
+    var rows = document.querySelectorAll('#tbodyAnimalList tr.animal-list-row');
+    if (!rows.length) {
+      setStatus('Масса: в описи нет строк животных. Откройте форму редактирования.');
+      return;
+    }
+
+    var rowMap = collectRowNumberMap();
+    var usedRows = [];
+    var filled = 0;
+    var overwritten = 0;
+    var noWeight = 0;
+    var noRow = 0;
+    var noField = 0;
+    var duplicateSkip = 0;
+    var failed = 0;
+    var anomalies = [];
+
+    for (var i = 0; i < anim.length; i++) {
+      var it = anim[i];
+      var kg = it.weightKg;
+      if (!kg) {
+        noWeight++;
+        continue;
+      }
+      var key = norm(it.number);
+      var row = rowMap[key];
+      if (!row) {
+        noRow++;
+        anomalies.push({ number: it.number, name: it.name, text: 'нет строки с таким номером в описи' });
+        continue;
+      }
+      if (usedRows.indexOf(row) !== -1) {
+        duplicateSkip++;
+        continue;
+      }
+      usedRows.push(row);
+      var input = row.querySelector('input.animal-list-animalWeight');
+      if (!input || input.disabled) {
+        noField++;
+        anomalies.push({ number: it.number, name: it.name, text: 'не найдено поле веса в строке' });
+        continue;
+      }
+      var prev = String(input.value || '').trim();
+      if (prev) overwritten++;
+      input.value = String(kg);
+      fireWeightEvents(input);
+      var now = parseWeightNumber(input.value);
+      if (now != null && Math.round(now) === kg) {
+        filled++;
+      } else {
+        failed++;
+        anomalies.push({ number: it.number, name: it.name, text: 'поле не приняло вес ' + kg + ' (стало «' + input.value + '»)' });
+      }
+    }
+
+    var parts = ['заполнено ' + filled + ' из ' + anim.length];
+    if (overwritten) parts.push('перезаписано ' + overwritten);
+    if (noWeight) parts.push('без веса в Excel ' + noWeight);
+    if (noRow) parts.push('нет в описи ' + noRow);
+    if (duplicateSkip) parts.push('повторный номер пропущен ' + duplicateSkip);
+    if (noField) parts.push('без поля веса ' + noField);
+    if (failed) parts.push('не принято полем ' + failed);
+    var summary = 'Масса: ' + parts.join('; ') + '.';
+    if (filled) summary += ' Проверьте и нажмите «Сохранить».';
+    setStatus(summary);
+
+    updateLiveLog('—', 'Масса', 'Заполнено ' + filled + ' из ' + anim.length + ' (Excel «' + (snapshot.sheet || 'Excel') + '»).');
+    var shown = 0;
+    for (var a = 0; a < anomalies.length && shown < 30; a++) {
+      updateLiveLog(anomalies[a].number, 'Масса не заполнена', (anomalies[a].name ? anomalies[a].name + ': ' : '') + anomalies[a].text);
+      shown++;
+    }
+    if (anomalies.length > shown) {
+      updateLiveLog('—', 'Масса', 'Показаны первые ' + shown + ' проблем из ' + anomalies.length + '.');
+    }
+  }
+
+  function startMassFill() {
+    if (state.running) {
+      setStatus('Идёт работа — дождитесь окончания.');
+      return;
+    }
+    var snap = loadExcelSnapshot();
+    if (!snap) {
+      setStatus('Нет данных Excel. Загрузите файл.');
+      return;
+    }
+    if (document.getElementById('tbodyAnimalList')) {
+      fillWeightsFromSnapshot(snap);
+      return;
+    }
+    var sourceUrl = snap.sourceUrl || '';
+    var pencilUrl = findPencilReturnUrl(sourceUrl) || findPencilReturnUrl('');
+    if (!pencilUrl) {
+      setStatus('Масса: не нашёл ссылку-карандаш. Откройте форму редактирования документа и нажмите «Заполнить массу».');
+      return;
+    }
+    var wantDoc = getVetDocumentIdFromUrl(sourceUrl);
+    var gotDoc = getVetDocumentIdFromUrl(pencilUrl);
+    if (wantDoc && gotDoc && wantDoc !== gotDoc) {
+      if (!window.confirm('Данные Excel загружались для документа ' + wantDoc + ', а на странице документ ' + gotDoc + '. Продолжить с текущим документом?')) {
+        return;
+      }
+    }
+    saveMassPending({ sourceUrl: sourceUrl, requestedAt: Date.now() });
+    setStatus('Возвращаюсь в форму по ссылке-карандашу для заполнения массы…');
+    navigateToStartUrl(pencilUrl);
+  }
+
+  async function maybeResumeMassFill() {
+    var pending = loadMassPending();
+    if (!pending) return;
+    clearMassPending();
+    if (!document.getElementById('tbodyAnimalList') && !document.getElementById('contractAddForm')) return;
+    setStatus('Заполняю массу из Excel…');
+    var hasRows = await waitForAnimalRows(10000);
+    if (!hasRows) {
+      setStatus('Масса: список животных не появился. Откройте форму и нажмите «Заполнить массу».');
+      return;
+    }
+    var snap = loadExcelSnapshot();
+    if (!snap) {
+      setStatus('Масса: данные Excel не найдены.');
+      return;
+    }
+    fillWeightsFromSnapshot(snap);
   }
 
   function createUI() {
@@ -1412,17 +2419,17 @@
     panel.id = 'horriot-auto-add-panel';
 
     var html = '';
-    html += '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">';
-    html += '<div style="font-weight:700;font-size:' + (metrics.fontSize + 1) + 'px;">Меркурий ← Excel (v0.2.1)</div>';
+    html += '<div id="haa-header" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;cursor:move;user-select:none;-webkit-user-select:none;" title="Перетащите панель; двойной клик — вернуть на место">';
+    html += '<div style="font-weight:700;font-size:' + (metrics.fontSize + 1) + 'px;pointer-events:none;">Меркурий ← Excel (v0.2.2)</div>';
     html += '<div style="display:flex;gap:4px;align-items:center;">';
     html += '<button id="haa-toggle" type="button" title="Свернуть / Развернуть" style="background:#8a6d3b;color:#fff;border:none;border-radius:3px;width:18px;height:18px;font-size:10px;font-weight:bold;cursor:pointer;padding:0;line-height:1;">' + (state.minimized ? '+' : '_') + '</button>';
-    html += '<a href="https://vk.me/osievich" target="_blank" title="Связаться с автором" style="display:inline-flex;justify-content:center;align-items:center;width:16px;height:16px;background:#8a6d3b;color:#fff;border-radius:50%;font-size:10px;font-weight:bold;text-decoration:none;">?</a>';
+    html += '<a href="https://github.com/botusss/korovy_mercury" target="_blank" rel="noopener noreferrer" title="Инструкция на GitHub (README)" style="display:inline-flex;justify-content:center;align-items:center;width:16px;height:16px;background:#8a6d3b;color:#fff;border-radius:50%;font-size:10px;font-weight:bold;text-decoration:none;">?</a>';
     html += '</div>';
     html += '</div>';
 
     html += '<div id="haa-body-content" style="display:' + (state.minimized ? 'none' : 'block') + ';">';
     html += '<div id="haa-notice-box" style="display:none;margin-bottom:6px;padding:5px 6px;max-height:' + noticeMaxHeight + 'px;overflow-y:auto;box-sizing:border-box;border:1px solid #6b9ac4;border-radius:4px;font-size:' + metrics.fontSize + 'px;line-height:1.35;white-space:pre-wrap;word-break:break-word;overflow-wrap:anywhere;"></div>';
-    html += '<div style="margin-bottom:6px;font-size:' + metrics.fontSize + 'px;opacity:.85;">1-й лист: номер + кличка</div>';
+    html += '<div style="margin-bottom:6px;font-size:' + metrics.fontSize + 'px;opacity:.85;">1-й лист: номер, кличка, вес</div>';
     html += '<input id="haa-file" type="file" accept=".xlsx,.xls" style="width:100%;margin-bottom:6px;font-size:' + metrics.fontSize + 'px;">';
 
     html += '<div style="display:flex;gap:6px;margin-bottom:6px;">';
@@ -1437,11 +2444,12 @@
     html += '<button id="haa-start" type="button" style="flex:1;padding:4px;font-size:' + metrics.fontSize + 'px;">Старт</button>';
     html += '<button id="haa-stop" type="button" style="flex:1;padding:4px;font-size:' + metrics.fontSize + 'px;" disabled>Стоп</button>';
     html += '</div>';
-    html += '<button id="haa-log" type="button" style="width:100%;padding:4px;margin-bottom:6px;font-size:' + metrics.fontSize + 'px;">Скачать лог</button>';
+    html += '<button id="haa-mass" type="button" style="width:100%;padding:4px;margin-bottom:6px;font-size:' + metrics.fontSize + 'px;" title="Заполнить вес животных в описи из Excel">Заполнить массу</button>';
     html += '<div id="haa-progress" style="font-size:' + metrics.fontSize + 'px;margin-bottom:4px;"></div>';
     html += '<div id="haa-status" style="font-size:' + metrics.fontSize + 'px;line-height:1.35;margin-bottom:6px;"></div>';
     html += '<div style="font-weight:600;font-size:' + Math.max(10, metrics.fontSize - 1) + 'px;margin-bottom:2px;color:#555;">Живой лог (последние записи):</div>';
     html += '<div id="haa-live-log" style="height:' + metrics.liveLogHeight + 'px;overflow-y:auto;background:#fff;border:1px solid #dcd6c8;padding:4px;font-size:' + Math.max(10, metrics.fontSize - 1) + 'px;font-family:monospace;line-height:1.25;text-align:left;"></div>';
+    html += '<a id="haa-contact" href="https://vk.me/osievich" target="_blank" rel="noopener noreferrer" title="Написать автору в VK" style="display:flex;align-items:center;justify-content:flex-end;gap:4px;margin-top:6px;font-size:' + Math.max(10, metrics.fontSize - 1) + 'px;color:#8a6d3b;text-decoration:none;"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" style="flex:0 0 auto;"><path d="M4 4h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9l-5 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2z"/></svg><span>Написать автору</span></a>';
     html += '</div>';
 
     panel.innerHTML = html;
@@ -1463,6 +2471,8 @@
     });
 
     document.body.appendChild(panel);
+    restorePanelPosition(panel);
+    bindPanelDrag(panel);
 
     document.getElementById('haa-toggle').addEventListener('click', function () {
       var content = document.getElementById('haa-body-content');
@@ -1505,7 +2515,7 @@
     document.getElementById('haa-file').addEventListener('change', function (e) {
       var file = e.target.files && e.target.files[0];
       if (!file) return;
-      clearSessionFromStorage();
+      clearReturnRecord();
       setStatus('Инициализация XLSX и чтение Excel…');
       parseExcel(file).then(function (res) {
         state.animals = res.animals;
@@ -1519,17 +2529,30 @@
         state.selectedKeepingPlace = readCurrentKeepingPlace();
         var liveLogEl = document.getElementById('haa-live-log');
         if (liveLogEl) liveLogEl.innerHTML = '';
+        saveExcelSnapshot(res, state.sourceUrl);
 
+        var dupInfo = analyzeExcelDuplicates();
         var alreadySkipped = applyPrecheckAlreadyInInventory();
-        document.getElementById('haa-file-info').textContent =
-          'Лист «' + res.sheetName + '»: ' + res.animals.length + ' жив.' +
-          (alreadySkipped ? ' (уже в описи: ' + alreadySkipped + ')' : '');
-        setStatus(alreadySkipped
-          ? 'Файл загружен. Пропущено уже добавленных: ' + alreadySkipped + '. Нажмите Старт.'
-          : 'Файл загружен. Старт.');
+        var infoParts = ['Лист «' + res.sheetName + '»: ' + res.animals.length + ' жив.'];
+        if (res.weightCount) infoParts.push('вес: ' + res.weightCount + ' из ' + res.animals.length);
+        if (dupInfo && dupInfo.groupsCount) {
+          infoParts.push('дублей: ' + dupInfo.groupsCount +
+            ' (повторных строк ' + dupInfo.duplicateRows + ', пропущено ' + dupInfo.skippedCount + ')');
+        }
+        if (alreadySkipped) infoParts.push('уже в описи: ' + alreadySkipped);
+        document.getElementById('haa-file-info').textContent = infoParts.join('; ');
+
+        var statusParts = ['Файл загружен.'];
+        if (dupInfo && dupInfo.groupsCount) {
+          statusParts.push('Дублей по номеру: ' + dupInfo.groupsCount +
+            ', пропущено повторных строк: ' + dupInfo.skippedCount + '.');
+        }
+        if (alreadySkipped) statusParts.push('Уже в описи: ' + alreadySkipped + '.');
+        statusParts.push('Нажмите Старт.');
+        setStatus(statusParts.join(' '));
         setProgress();
         updateButtons();
-        saveSessionToStorage({ pendingAction: null });
+        saveReturnRecord({ pendingAction: null });
       }).catch(function (err) {
         state.animals = [];
         document.getElementById('haa-file-info').textContent = '';
@@ -1550,7 +2573,7 @@
       refreshNotice().catch(function () {});
     });
 
-    document.getElementById('haa-log').addEventListener('click', downloadLog);
+    document.getElementById('haa-mass').addEventListener('click', startMassFill);
 
     if (state.notice) renderNotice(state.notice);
     updateButtons();
@@ -1558,17 +2581,16 @@
   }
 
   function restoreAndHandlePendingSession() {
-    var saved = loadSessionFromStorage();
+    var saved = loadReturnRecord();
     if (!saved) return;
 
-    var sessionKey = saved._storageKey || getSessionKey();
     state.animals = saved.animals || [];
     state.log = saved.log || [];
     state.index = saved.index || 0;
     state.ok = saved.ok || 0;
     state.fail = saved.fail || 0;
     state.skip = saved.skip || 0;
-    state.sourceUrl = (saved.pendingAction && saved.pendingAction.returnUrl) || saved.sourceUrl || window.location.href;
+    state.sourceUrl = saved.sourceUrl || (saved.pendingAction && saved.pendingAction.returnUrl) || window.location.href;
     state.selectedKeepingPlace = saved.selectedKeepingPlace || null;
     state.facilityName = saved.facilityName || detectFacilityName();
 
@@ -1591,63 +2613,73 @@
     updateButtons();
 
     var pending = saved.pendingAction;
+
     if (pending && pending.mode === 'final') {
-      clearSessionFromStorage(sessionKey);
-      loadXLSX().then(function () {
-        downloadLog();
-        setStatus('Готово (после сохранения). Лог скачан. ОК: ' + state.ok + ', пропуск: ' + state.skip + ', ошибки: ' + state.fail);
-      }).catch(function () {
-        setStatus('Готово (после сохранения). ОК: ' + state.ok + ', пропуск: ' + state.skip + ', ошибки: ' + state.fail);
-      });
+      if (isVetDocumentSaveConfirmed()) {
+        clearReturnRecord();
+        loadXLSX().then(function () {
+          downloadLog();
+          setStatus('Готово (после сохранения). Лог скачан. ОК: ' + state.ok + ', пропуск: ' + state.skip + ', ошибки: ' + state.fail);
+        }).catch(function () {
+          setStatus('Готово (после сохранения). ОК: ' + state.ok + ', пропуск: ' + state.skip + ', ошибки: ' + state.fail);
+        });
+      } else {
+        var finalErr = getSaveValidationError();
+        var finalDetails = 'Страница не подтверждает успешное сохранение' +
+          (finalErr ? ': ' + finalErr : '') + '. Проверьте форму и нажмите Старт.';
+        appendLogEntry('—', '—', 'Сохранение не подтверждено', finalDetails);
+        updateLiveLog('—', 'Сохранение не подтверждено', finalDetails);
+        saveReturnRecord({ pendingAction: null });
+        setStatus('Сохранение не подтверждено: ' + finalDetails);
+      }
       return;
     }
 
     if (pending && pending.mode === 'checkpoint' && state.animals.length > 0 && state.index < state.animals.length) {
-      var targetUrl = pending.returnUrl || state.sourceUrl;
-      var attempts = Number(pending.returnAttempts || 0);
-
-      if (!canOpenHorriotDialog()) {
-        if (!targetUrl) {
-          clearReturnRecord();
-          setStatus('Сохранено (' + state.index + ' / ' + state.animals.length + '). Не указан стартовый URL — откройте форму и нажмите Старт.');
-          return;
-        }
-
-        if (attempts >= CFG.maxReturnAttempts) {
-          clearReturnRecord();
-          setStatus('Сохранено (' + state.index + ' / ' + state.animals.length + '). Не удалось вернуться за ' + CFG.maxReturnAttempts + ' попыток — откройте форму и нажмите Старт.');
-          return;
-        }
-
-        var nextAttempt = attempts + 1;
-        var delayMs = computeReturnDelay(nextAttempt);
-        saveReturnRecord({
-          sourceUrl: targetUrl,
-          pendingAction: Object.assign({}, pending, {
-            returnUrl: targetUrl,
-            returnAttempts: nextAttempt,
-            lastAttemptAt: Date.now()
-          })
-        });
-
-        var reasonText = isOnOperatorUi() ? 'Попали на operatorui, ' : '';
-        setStatus(reasonText + 'возвращаюсь на стартовую страницу (' + nextAttempt + '/' + CFG.maxReturnAttempts + ', пауза ' + (delayMs / 1000).toFixed(1) + 'с)…');
-
+      if (canOpenHorriotDialog()) {
+        setStatus('Форма открыта. Продолжаю с ' + state.index + ' / ' + state.animals.length + '…');
         setTimeout(function () {
-          navigateToStartUrl(targetUrl);
-        }, delayMs);
+          run({ resume: true });
+        }, 400);
         return;
       }
 
-      clearReturnRecord();
-      saveSessionToStorage({
+      var targetUrl = saved.sourceUrl || pending.returnUrl || '';
+      var attempts = Number(pending.returnAttempts || 0);
+
+      if (attempts >= CFG.maxReturnAttempts) {
+        clearReturnRecord();
+        setStatus('Сохранено (' + state.index + ' / ' + state.animals.length + '). Не удалось вернуться за ' +
+          CFG.maxReturnAttempts + ' попыток — откройте форму и нажмите Старт.');
+        return;
+      }
+
+      var nextAttempt = attempts + 1;
+      var pencilUrl = findPencilReturnUrl(targetUrl);
+      var gotoUrl = pencilUrl || targetUrl;
+      var delayMs = pencilUrl ? 50 : computeReturnDelay(nextAttempt);
+
+      saveReturnRecord({
         sourceUrl: targetUrl,
-        pendingAction: null
-      }, getSessionKeyForUrl(targetUrl));
+        pendingAction: Object.assign({}, pending, {
+          returnUrl: pencilUrl || targetUrl,
+          returnAttempts: nextAttempt,
+          lastAttemptAt: Date.now()
+        })
+      });
+
+      if (!gotoUrl) {
+        clearReturnRecord();
+        setStatus('Сохранено (' + state.index + ' / ' + state.animals.length + '). Не указан стартовый URL — откройте форму и нажмите Старт.');
+        return;
+      }
+
+      setStatus((pencilUrl ? 'Возвращаюсь в форму по ссылке-карандашу' : 'Ссылка-карандаш не найдена — возвращаюсь по сохранённому URL') +
+        ' (' + nextAttempt + '/' + CFG.maxReturnAttempts + ', пауза ' + (delayMs / 1000).toFixed(1) + 'с)…');
 
       setTimeout(function () {
-        run({ resume: true });
-      }, 600);
+        navigateToStartUrl(gotoUrl);
+      }, delayMs);
       return;
     }
 
@@ -1658,6 +2690,9 @@
 
   createUI();
   restoreAndHandlePendingSession();
+  maybeResumeMassFill().catch(function (e) {
+    console.error(e);
+  });
   refreshNotice().catch(function () {});
   loadXLSX().catch(function () {});
 
@@ -1683,7 +2718,7 @@
     getState: function () { return state; }
   };
 
-  console.log('%cМеркурий←Excel (v0.2.1): панель справа. Загрузите xlsx и нажмите Старт.', 'color:#1b5e20;font-weight:bold;');
+  console.log('%cМеркурий←Excel (v0.2.2): панель справа. Загрузите xlsx и нажмите Старт.', 'color:#1b5e20;font-weight:bold;');
 
   function injectBundledXLSX(window) {
 /*! xlsx.js (C) 2013-present SheetJS -- http://sheetjs.com */
