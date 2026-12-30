@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         korovy_mercuryvetrfru
 // @namespace    mercuryvetrfru
-// @version      0.2.2.1
+// @version      0.2.3
 // @description  Автоматический поиск и добавление животных из файла Excel в ИС Меркурий
 // @author       Vit O
 // @license      MIT
@@ -600,6 +600,21 @@
     return String(s == null ? '' : s).replace(/\u00a0/g, ' ').trim().toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ');
   }
 
+  // Только для номера из Excel без ведущих нулей: варианты с нулями слева (1 -> 01, 001, 0001, 00001).
+  // Номер из Excel с ведущими нулями (007) не дополняется и не сравнивается с 7.
+  function paddedNumberVariants(number) {
+    var n = norm(number);
+    if (!/^[1-9]\d*$/.test(n)) return [];
+    var out = [];
+    var maxZeros = 4;
+    for (var z = 1; z <= maxZeros; z++) {
+      var zeros = '';
+      for (var k = 0; k < z; k++) zeros += '0';
+      out.push(zeros + n);
+    }
+    return out;
+  }
+
   function cellText(v) {
     if (v == null || v === '') return '';
     if (typeof v === 'number') {
@@ -758,6 +773,21 @@
     return set;
   }
 
+  function findExistingInventoryMatchInSet(existing, number) {
+    var want = norm(number);
+    if (!want || !existing) return '';
+    if (existing[want]) return want;
+    var variants = paddedNumberVariants(want);
+    for (var v = 0; v < variants.length; v++) {
+      if (existing[variants[v]]) return variants[v];
+    }
+    return '';
+  }
+
+  function findExistingInventoryMatch(number) {
+    return findExistingInventoryMatchInSet(collectExistingInventorySet(), number);
+  }
+
   function formatRowNumbers(rows) {
     if (!rows || !rows.length) return '';
     if (rows.length === 1) return 'строка ' + rows[0];
@@ -890,11 +920,14 @@
       var item = state.animals[i];
       if (item._duplicateSkippedAtLoad) continue;
       var key = norm(item.number);
-      if (key && existing[key]) {
+      var matched = findExistingInventoryMatchInSet(existing, item.number);
+      if (matched) {
         item._precheckedInInventory = true;
         skippedCount++;
         state.skip++;
-        logStatus(item, 'Уже в описи', 'Есть в списке животных документа (проверено при загрузке файла)');
+        var precheckDetails = 'Есть в списке животных документа (проверено при загрузке файла)';
+        if (matched !== key) precheckDetails += '; номер в Хорриот: ' + matched + ' (совпал без учёта ведущих нулей)';
+        logStatus(item, 'Уже в описи', precheckDetails);
       }
     }
     return skippedCount;
@@ -1529,14 +1562,22 @@
     return list;
   }
 
-  function rowHasMarking(tr, targetNumber) {
+  function rowMarkingMatch(tr, targetNumber) {
     var wantNum = norm(targetNumber);
-    if (!wantNum) return false;
+    if (!wantNum) return null;
     var marks = rowMarkingsList(tr);
     for (var i = 0; i < marks.length; i++) {
-      if (norm(marks[i]) === wantNum) return true;
+      if (norm(marks[i]) === wantNum) return { exact: true, marking: marks[i] };
     }
-    return false;
+    var variants = paddedNumberVariants(wantNum);
+    if (variants.length) {
+      for (var v = 0; v < variants.length; v++) {
+        for (var m = 0; m < marks.length; m++) {
+          if (norm(marks[m]) === variants[v]) return { exact: false, marking: marks[m] };
+        }
+      }
+    }
+    return null;
   }
 
   function rowMarkingsText(tr) {
@@ -1548,27 +1589,47 @@
   function inspectResultRows(rows, expectedName, expectedNumber) {
     var wantNum = norm(expectedNumber);
     var wantNick = norm(expectedName);
-    if (!wantNum) return { exactFound: false, matches: [], names: [] };
+    if (!wantNum) return { found: false, exactFound: false, matches: [], names: [] };
 
-    var exactRows = [];
+    var exactEntries = [];
+    var paddedEntries = [];
     for (var i = 0; i < rows.length; i++) {
-      if (rowHasMarking(rows[i], expectedNumber)) exactRows.push(rows[i]);
+      var found = rowMarkingMatch(rows[i], expectedNumber);
+      if (!found) continue;
+      var entry = { row: rows[i], marking: found.marking || '', exact: found.exact };
+      if (found.exact) exactEntries.push(entry);
+      else paddedEntries.push(entry);
     }
-    if (!exactRows.length) return { exactFound: false, matches: [], names: [] };
+    // Точное совпадение номера приоритетнее совпадения с ведущими нулями.
+    var entries = exactEntries.length ? exactEntries : paddedEntries;
+    if (!entries.length) return { found: false, exactFound: false, matches: [], names: [] };
 
     var matches = [];
     var names = [];
-    for (var j = 0; j < exactRows.length; j++) {
-      var tr = exactRows[j];
+    for (var j = 0; j < entries.length; j++) {
+      var item = entries[j];
+      var tr = item.row;
       var rawNick = rowNickname(tr);
       var nickNorm = norm(rawNick);
       var display = rawNick || '(пусто)';
       if (names.indexOf(display) === -1) names.push(display);
       if (wantNick && nickNorm && nickNorm === wantNick) {
-        matches.push({ row: tr, foundName: rawNick });
+        matches.push({
+          row: tr,
+          foundName: rawNick,
+          foundNumber: item.marking,
+          usedPadded: !item.exact
+        });
       }
     }
-    return { exactFound: true, matches: matches, names: names, exactCount: exactRows.length };
+    return {
+      found: true,
+      exactFound: true,
+      matches: matches,
+      names: names,
+      exactCount: entries.length,
+      usedPadded: !exactEntries.length
+    };
   }
 
   function getCurrentPageNumber() {
@@ -1648,12 +1709,16 @@
       if (inspected.matches.length) {
         var match = inspected.matches[0];
         var warnings = [];
+        if (match.usedPadded) {
+          warnings.push('номер в Хорриот: ' + (match.foundNumber || '?') + ' (совпал без учёта ведущих нулей)');
+        }
         if (pagesChecked > 1) warnings.push('найдено на странице ' + pageNo);
         if (inspected.matches.length > 1) warnings.push('строк с этой кличкой и номером: ' + inspected.matches.length + ' — взята первая');
         return {
           kind: 'ok',
           row: match.row,
           foundName: match.foundName,
+          usedPadded: !!match.usedPadded,
           multi: inspected.matches.length > 1,
           warn: warnings.join('; '),
           pagesChecked: pagesChecked,
@@ -1694,7 +1759,8 @@
     return {
       kind: 'not_found',
       details: notFoundDetails,
-      pagesChecked: pagesChecked
+      pagesChecked: pagesChecked,
+      totalRows: totalRows
     };
   }
 
@@ -1704,8 +1770,7 @@
       if (document.querySelector('#tbodyAnimalList tr[data-guid="' + guid + '"]')) return true;
     }
     if (number) {
-      var existing = collectExistingInventorySet();
-      if (existing[norm(number)]) return true;
+      if (findExistingInventoryMatch(number)) return true;
     }
     return false;
   }
@@ -1858,9 +1923,12 @@
     if (item && (item._precheckedInInventory || item._duplicateSkippedAtLoad)) {
       return;
     }
-    if (isAlreadyInInventory('', item.number)) {
+    var existingMatch = findExistingInventoryMatch(item.number);
+    if (existingMatch) {
       state.skip++;
-      logStatus(item, 'Уже в описи', 'Есть в списке животных документа (проверено перед поиском)');
+      var existingDetails = 'Есть в списке животных документа (проверено перед поиском)';
+      if (existingMatch !== norm(item.number)) existingDetails += '; номер в Хорриот: ' + existingMatch + ' (совпал без учёта ведущих нулей)';
+      logStatus(item, 'Уже в описи', existingDetails);
       return;
     }
     await ensureDialogOpen();
@@ -2419,7 +2487,7 @@
 
     var html = '';
     html += '<div id="haa-header" style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;cursor:move;user-select:none;-webkit-user-select:none;" title="Перетащите панель; двойной клик — вернуть на место">';
-    html += '<div style="font-weight:700;font-size:' + (metrics.fontSize + 1) + 'px;pointer-events:none;">Меркурий ← Excel (v0.2.2)</div>';
+    html += '<div style="font-weight:700;font-size:' + (metrics.fontSize + 1) + 'px;pointer-events:none;">Меркурий ← Excel (v0.2.3)</div>';
     html += '<div style="display:flex;gap:4px;align-items:center;">';
     html += '<button id="haa-toggle" type="button" title="Свернуть / Развернуть" style="background:#8a6d3b;color:#fff;border:none;border-radius:3px;width:18px;height:18px;font-size:10px;font-weight:bold;cursor:pointer;padding:0;line-height:1;">' + (state.minimized ? '+' : '_') + '</button>';
     html += '<a href="https://github.com/botusss/korovy_mercury" target="_blank" rel="noopener noreferrer" title="Инструкция на GitHub (README)" style="display:inline-flex;justify-content:center;align-items:center;width:16px;height:16px;background:#8a6d3b;color:#fff;border-radius:50%;font-size:10px;font-weight:bold;text-decoration:none;">?</a>';
@@ -2717,7 +2785,7 @@
     getState: function () { return state; }
   };
 
-  console.log('%cМеркурий←Excel (v0.2.2): панель справа. Загрузите xlsx и нажмите Старт.', 'color:#1b5e20;font-weight:bold;');
+  console.log('%cМеркурий←Excel (v0.2.3): панель справа. Загрузите xlsx и нажмите Старт.', 'color:#1b5e20;font-weight:bold;');
 
   function injectBundledXLSX(window) {
 /*! xlsx.js (C) 2013-present SheetJS -- http://sheetjs.com */
